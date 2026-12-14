@@ -187,9 +187,8 @@ bool GBADeserialize(struct GBA* gba, const struct GBASerializedState* state) {
 	GBAUnlCartDeserialize(gba, state);
 	gba->memory.activeRegion = -1;
 	gba->cpu->memory.setActiveRegion(gba->cpu, gba->cpu->gprs[ARM_PC]);
-	if (state->biosPrefetch) {
-		LOAD_32(gba->memory.biosPrefetch, 0, &state->biosPrefetch);
-	}
+	// Zero is a value too: left out, a load keeps the machine's stale one
+	LOAD_32(gba->memory.biosPrefetch, 0, &state->biosPrefetch);
 	LOAD_32(gba->memory.lastPrefetchedPc, 0, &state->lastPrefetchedPc);
 	if (gba->cpu->cpsr.t) {
 		gba->cpu->executionMode = MODE_THUMB;
