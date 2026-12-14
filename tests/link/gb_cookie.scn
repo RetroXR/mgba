@@ -1,0 +1,25 @@
+# Two Game Boys play Yoshi's Cookie against each other over the link cable
+# (gb-sio), on mGBA's Game Boy core. Each picks VS on the title screen and
+# enters its name, then each moves its own cursor and shifts rows of
+# cookies. The state is saved in play; then the cable is pulled and plugged
+# back in, and console 1 is reset.
+#
+# Binds: mgba, the core; cookie, Yoshi's Cookie (USA, Europe), .gb.
+console 0 core=mgba rom=cookie
+console 1 core=mgba rom=cookie
+option 0 mgba_gb_model Game Boy
+option 1 mgba_gb_model Game Boy
+input 0 0 gb_cookie_c0.inp
+input 1 0 gb_cookie_c1.inp
+0 cable 0:0 1:0
+350 checkpoint names
+600 checkpoint menu
+1000 checkpoint game
+1040 save mid
+1040 checkpoint saved
+1200 checkpoint played
+1260 uncable 0:0
+1320 cable 0:0 1:0
+1380 reset 1
+1500 checkpoint after
+1560 end

@@ -8,37 +8,22 @@
 #include <mgba/internal/gb/gb.h>
 #include <mgba/internal/gb/io.h>
 
-/* Names the emulated wire. Byte for byte what gambatte's driver calls it, so the
- * two can be joined by one cable; a Game Boy Advance's is "gba-sio" and the
- * bus refuses to join the two, which is the refusal the sockets make in the
- * room. */
-#define GBNL_PROTOCOL "gb-sio"
-
-/* The Game Boy's timing rate. A bit is GBSIOCyclesPerTransfer ticks and takes
- * twice that outside double speed, which puts a normal transfer at 8192 ticks
- * and a byte at 8192 Hz -- so the clock runs at 8388608 whatever the machine is
- * doing. */
+/* Twice 4194304, the Game Boy's normal CPU clock: mGBA's Game Boy timing
+ * runs at this rate in either speed. */
 #define GBNL_CLOCK_RATE 8388608ull
 
-/* Rendezvous roughly every quarter of a transfer.
- *
- * The horizon is how far two machines may drift apart, and it is also how stale
- * the peer's serial register can be when this one clocks a byte out of it. A
- * game arms its end -- writes SB, then SC -- and then waits, so the value is
- * long settled; a quarter of a byte time is comfortably inside the gap any link
- * protocol leaves between bytes.
- *
- * The floor is cost: every grain is a rendezvous between two emulation threads.
- * The fast figure is a quarter of a Game Boy Color fast transfer by the same
- * reasoning and is thirty-two times as expensive, and is paid only while a
- * machine is actually running its link at 256 kHz. */
-#define GBNL_GRAIN_NORMAL 2048ull
-#define GBNL_GRAIN_FAST 64ull
+/* How far ahead of itself a machine promises not to originate anything, so
+ * how late every message lands and how often two machines rendezvous: a
+ * quarter of a fast transfer while the cable is in use, a quarter of a normal
+ * one while it is idle. The clocking end finds the other re-armed only if it
+ * leaves about two horizons between one byte and the next, and Pokemon's
+ * exchange leaves about 2600 ticks. The same values as gambatte's. */
+#define GBNL_HORIZON_IN_USE 64ull
+#define GBNL_HORIZON_IDLE 2048ull
 
-/* How long a machine keeps saying what it is holding after the cable moves,
- * counted in rendezvous. The window has to outlast the peer reaching its own
- * first rendezvous after the rebuild, which is one. */
-#define GBNL_REANNOUNCE_GRAINS 8
+/* How long after its last clock, sent or received, the cable counts as in
+ * use: an eighth of a second. */
+#define GBNL_IN_USE_HOLD 1048576ull
 
 enum {
 	GBNL_STATE = 1,
@@ -52,87 +37,84 @@ enum {
 
 #define GBNL_MSG_SIZE 8
 
+/* The record: the fields GBSIONetlinkSave writes, then the queue at its full
+ * length. */
+#define GBNL_ENTRY_SIZE (8 + 3)
+#define GBNL_HEAD_SIZE (4 + 4 + 8 + 8 + 1 + 8 + 1 + 1 + 1 + 1 + 1 + 1 + 8 + 1 + 1 + 8 + 1 + 1 + \
+                        1 + 1 + 4 + 1 + 4 + 1)
+#define GBNL_STATE_SIZE (GBNL_HEAD_SIZE + GBNL_PENDING_MAX * GBNL_ENTRY_SIZE)
+
 static bool GBSIONetlinkInit(struct GBSIODriver* driver);
 static void GBSIONetlinkDeinit(struct GBSIODriver* driver);
 static void GBSIONetlinkWriteSB(struct GBSIODriver* driver, uint8_t value);
 static uint8_t GBSIONetlinkWriteSC(struct GBSIODriver* driver, uint8_t value);
-static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
+
+static void _ask(struct GBLinkPort* port, uint64_t now, uint64_t frameEnd, uint64_t* safe, uint64_t* request);
+static void _answered(struct GBLinkPort* port, uint32_t wakeFlags);
+static void _due(struct GBLinkPort* port, uint64_t now);
+static uint64_t _dueAt(const struct GBLinkPort* port);
 
 static struct GB* _gb(struct GBSIONetlink* nl) {
 	return nl->d.p->p;
 }
 
 static uint64_t _now(struct GBSIONetlink* nl) {
-	int32_t raw = mTimingCurrentTime(&_gb(nl)->timing);
-	int32_t delta;
-
-	if (!nl->haveRaw) {
-		nl->haveRaw = true;
-		nl->lastRaw = raw;
-		return nl->nowBase;
-	}
-
-	/* Signed difference, so the int32 wrapping round is just another step
-	 * forward. Called at least once a grain, so a delta can never come close to
-	 * needing more room than this. */
-	delta = raw - nl->lastRaw;
-	nl->lastRaw = raw;
-	if (delta > 0) {
-		nl->nowBase += (uint64_t) delta;
-	}
-	return nl->nowBase;
+	return GBLinkPortsNow(nl->port.ports);
 }
 
-/* How long a transfer takes, in ticks. GBSIOWriteSC works this out the same way
- * and it has to agree, because this is what says when a machine stops being
- * something a peer can read. */
+/* How long a transfer takes, in ticks: eight bits of GBSIOCyclesPerTransfer,
+ * which take twice as long outside double speed, as GBSIOWriteSC books it. */
 static uint64_t _transferTicks(struct GBSIONetlink* nl, bool fast) {
 	int period = GBSIOCyclesPerTransfer[fast ? 1 : 0];
 	return (uint64_t) period * (2 - _gb(nl)->doubleSpeed) * 8;
 }
 
+static bool _inUse(struct GBSIONetlink* nl, uint64_t now) {
+	return nl->clockSeen && now - nl->lastClock < GBNL_IN_USE_HOLD;
+}
+
+static void _clocked(struct GBSIONetlink* nl, uint64_t tick) {
+	nl->lastClock = tick;
+	nl->clockSeen = true;
+	nl->horizon = GBNL_HORIZON_IN_USE;
+}
+
+/* Stamped at `tick` or as soon after as the promise and the earlier stamps
+ * allow. Only inside a frame: the caller leaves the state unpublished
+ * otherwise, and it goes out as the next frame runs. */
 static void _wire(struct GBSIONetlink* nl, uint64_t tick, uint8_t type, uint8_t sb, uint8_t flags) {
 	uint8_t msg[GBNL_MSG_SIZE];
 
-	/* Nothing may be sent before this machine has rendezvoused, because the
-	 * rendezvous is what anchors the origin the bus measures a tick from. A
-	 * message sent between a bus rebuild and the next one carries an offset from
-	 * an origin that has been thrown away, and lands in the peer's far future
-	 * where its clock never reaches it. */
-	if (!nl->anchored) {
-		uint64_t now = _now(nl);
-		nl->grant = nl->link->advance(nl->handle, now, now + nl->horizon, now, NULL);
-		nl->anchored = true;
+	if (tick < nl->promise) {
+		tick = nl->promise;
 	}
+	if (tick < nl->lastStamp) {
+		tick = nl->lastStamp;
+	}
+	nl->lastStamp = tick;
 
 	memset(msg, 0, sizeof(msg));
 	msg[0] = type;
 	msg[1] = (uint8_t) nl->selfId;
 	msg[2] = sb;
 	msg[3] = flags;
-	nl->link->send_msg(nl->handle, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+	nl->link->send_msg(nl->port.handle, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
 }
 
 /* Say what this machine's serial port is holding, if it has changed.
  *
- * Armed means the guest has set the transfer bit and is waiting to be clocked. A
- * machine in the middle of a transfer is NOT armed even though that bit is still
- * set: the peer's byte is shifted into SB as the transfer runs, so what the
- * register holds part way through is half of each byte and belongs to nobody.
+ * Armed means the guest has set the transfer bit and is waiting to be clocked.
+ * A machine in the middle of a transfer is NOT armed even though that bit is
+ * still set: what the register holds part way through belongs to nobody.
  *
- * The transfer SPEED is deliberately not published. SC bit 1 belongs to whichever
- * machine clocks the transfer, and that is what GBNL_CLOCK carries.
- *
- * The registers are passed in rather than read out of memory, because GBIOWrite
- * calls the driver BEFORE it stores the value: read from memory here and this
- * machine offers the byte before the one the game just loaded, which is the kind
- * of fault a protocol survives for exactly one exchange.
- */
+ * The registers are passed in rather than read out of memory, because
+ * GBIOWrite calls the driver BEFORE it stores the value. */
 static void _publish(struct GBSIONetlink* nl, uint8_t sb, uint8_t sc) {
 	uint8_t flags = 0;
 	uint8_t out;
 
-	if (!nl->attached) {
+	if (!nl->port.handle || nl->peers < 2 || !GBLinkPortsInFrame(nl->port.ports)) {
+		nl->published = false;
 		return;
 	}
 
@@ -150,6 +132,11 @@ static void _publish(struct GBSIONetlink* nl, uint8_t sb, uint8_t sc) {
 	_wire(nl, _now(nl) + nl->horizon, GBNL_STATE, out, flags);
 }
 
+static void _publishRegisters(struct GBSIONetlink* nl) {
+	struct GB* gb = _gb(nl);
+	_publish(nl, gb->memory.io[GB_REG_SB], gb->memory.io[GB_REG_SC]);
+}
+
 static void _apply(struct GBSIONetlink* nl, const struct GBSIONetlinkMessage* msg) {
 	switch (msg->type) {
 	case GBNL_STATE:
@@ -157,6 +144,7 @@ static void _apply(struct GBSIONetlink* nl, const struct GBSIONetlinkMessage* ms
 		nl->peerArmed = (msg->flags & GBNL_FLAG_ARMED) != 0;
 		break;
 	case GBNL_CLOCK:
+		_clocked(nl, msg->tick);
 		nl->clockReady = true;
 		nl->clockAt = msg->tick;
 		nl->clockSb = msg->sb;
@@ -167,127 +155,27 @@ static void _apply(struct GBSIONetlink* nl, const struct GBSIONetlinkMessage* ms
 	}
 }
 
-static void _queue(struct GBSIONetlink* nl, const struct GBSIONetlinkMessage* msg) {
-	if (nl->pendingCount >= GBNL_PENDING_MAX) {
-		/* Nothing sane fills this: a peer publishes on change, and it cannot change
-		 * more than a handful of times inside one horizon, because it can never be
-		 * more than one ahead of this machine.
-		 *
-		 * So this drops the message and says so, rather than making room by acting on
-		 * an older one early. Acting early would change what the guest reads at a
-		 * moment decided by how many messages happened to have arrived, which is
-		 * wall-clock luck, and that is the one thing that must not reach a guest two
-		 * netplay peers are both replaying. */
-		mLOG(GB_SIO, WARN, "netlink: inbox full, dropping a message the horizon"
-		     " should have made impossible");
-		return;
-	}
-	nl->pending[nl->pendingCount] = *msg;
-	++nl->pendingCount;
-}
-
-/* Act on everything whose tick has come round.
- *
- * Acting on a message the moment it arrives is the whole difference between a
- * link that replays and one that does not: WHEN it arrives is a wall-clock
- * accident, when its tick comes round is not. */
-static void _applyDue(struct GBSIONetlink* nl) {
-	uint64_t now = _now(nl);
-
-	while (nl->pendingCount > 0 && nl->pending[0].tick <= now) {
-		_apply(nl, &nl->pending[0]);
-		memmove(&nl->pending[0], &nl->pending[1],
-		        sizeof(struct GBSIONetlinkMessage) * (nl->pendingCount - 1));
-		--nl->pendingCount;
-	}
-
-	/* A clock nobody answered. The guest was not armed when the peer drove the
-	 * line, so this machine took no part in that transfer and must not take part
-	 * in it later either: leaving it standing would hand the byte to whatever the
-	 * game arms NEXT, one transfer out of step. */
-	if (nl->clockReady && now > nl->clockAt + _transferTicks(nl, nl->clockFast)) {
-		nl->clockReady = false;
-	}
-}
-
-static void _pump(struct GBSIONetlink* nl) {
-	uint8_t buf[GBNL_MSG_SIZE];
-	uint64_t tick;
-	unsigned from;
-	size_t len = sizeof(buf);
-
-	if (!nl->attached) {
-		return;
-	}
-
-	while (nl->link->recv_msg(nl->handle, &tick, &from, buf, &len)) {
-		if (len == GBNL_MSG_SIZE) {
-			struct GBSIONetlinkMessage msg;
-			msg.tick = tick;
-			msg.type = buf[0];
-			msg.sb = buf[2];
-			msg.flags = buf[3];
-			_queue(nl, &msg);
-		}
-		len = sizeof(buf);
-	}
-}
-
-static void _refreshPeers(struct GBSIONetlink* nl) {
-	unsigned was = nl->peers;
-	unsigned count = 0;
-	int id;
-
-	if (!nl->attached) {
-		return;
-	}
-
-	id = nl->link->peers(nl->handle, &count);
-	nl->cabled = id >= 0 && count >= 2;
-	if (id < 0) {
-		nl->selfId = 0;
-		nl->peers = 0;
-	} else if (count > MAX_GBS) {
-		/* The bus is protocol-agnostic and will happily join five machines; a
-		 * Game Boy link cable joins two. */
-		mLOG(GB_SIO, WARN, "Link has %u machines on it; a Game Boy link cable carries %i",
-		     count, MAX_GBS);
-		nl->selfId = 0;
-		nl->peers = 0;
-	} else {
-		nl->selfId = id;
-		nl->peers = count;
-	}
-
-	if (nl->peers != was) {
-		/* Forget the other end, and say everything again. What was on the wire a
-		 * moment ago is not evidence about what is on it now: a lead that has
-		 * moved may be joining two different machines. And a machine cabled in
-		 * after the last change would otherwise never hear a state at all. */
-		nl->peerSb = 0xFF;
-		nl->peerArmed = false;
-		nl->published = false;
-		nl->anchored = false;
-		nl->reannounceUntil = _now(nl) + GBNL_REANNOUNCE_GRAINS * nl->grain;
-		nl->clockReady = false;
-		nl->pendingCount = 0;
-		mLOG(GB_SIO, DEBUG, "netlink: %u machine(s) on the wire, this one is %i",
-		     nl->peers, nl->selfId);
-	}
-}
-
-/* Take part in a transfer a peer is clocking.
- *
- * GBSIOWriteSC arms this machine and schedules nothing, because a unit on the
- * external clock has nothing to schedule until somebody drives it. This is that
- * moment, and it books the same completion the master's own write books. */
-static void _acceptClock(struct GBSIONetlink* nl) {
+/* Take part in a transfer a peer is clocking. GBSIOWriteSC arms this machine
+ * and books nothing, because a unit on the external clock has nothing to book
+ * until somebody drives it. This is that moment. */
+static bool _acceptClock(struct GBSIONetlink* nl, uint64_t now) {
 	struct GBSIO* sio = nl->d.p;
 	struct GB* gb = _gb(nl);
+	uint8_t sc = gb->memory.io[GB_REG_SC];
 	int period;
 
-	if (!GBRegisterSCIsEnable(gb->memory.io[GB_REG_SC]) || sio->remainingBits) {
-		return;
+	if (!nl->clockReady || now < nl->clockAt) {
+		return false;
+	}
+	/* A clock nobody answered: the guest was not armed when the peer drove the
+	 * line, so it took no part in that transfer and must not take part in it
+	 * later, one transfer out of step. */
+	if (now > nl->clockAt + _transferTicks(nl, nl->clockFast)) {
+		nl->clockReady = false;
+		return false;
+	}
+	if (!GBRegisterSCIsEnable(sc) || GBRegisterSCIsShiftClock(sc) || sio->remainingBits) {
+		return false;
 	}
 
 	sio->pendingSB = nl->clockSb;
@@ -300,8 +188,44 @@ static void _acceptClock(struct GBSIONetlink* nl) {
 	nl->clockReady = false;
 	nl->fastSeen = nl->clockFast;
 	nl->busy = true;
-	nl->busyUntil = _now(nl) + _transferTicks(nl, nl->clockFast);
+	nl->busyUntil = now + _transferTicks(nl, nl->clockFast);
 	nl->published = false;
+	_publish(nl, 0xFF, 0);
+	return true;
+}
+
+static void _membership(struct GBSIONetlink* nl) {
+	unsigned was = nl->peers;
+	int wasId = nl->selfId;
+	unsigned count = 0;
+	int id = nl->link->peers(nl->port.handle, &count);
+
+	if (id < 0) {
+		nl->selfId = 0;
+		nl->peers = 0;
+	} else if (count > MAX_GBS) {
+		/* The bus will join five machines; a Game Boy link cable joins two. */
+		mLOG(GB_SIO, WARN, "netlink: %u machines on one wire; a Game Boy link cable carries %i", count, MAX_GBS);
+		nl->selfId = 0;
+		nl->peers = 0;
+	} else {
+		nl->selfId = id;
+		nl->peers = count;
+	}
+	if (nl->peers != was || nl->selfId != wasId) {
+		mLOG(GB_SIO, DEBUG, "netlink: %u machine(s) on the wire, this one is %i", nl->peers, nl->selfId);
+	}
+}
+
+/* Forget the other end and say everything again. What was on the wire a
+ * moment ago is not evidence about what is on it now, and a machine cabled in
+ * since has never been told anything. */
+static void _forgetPeer(struct GBSIONetlink* nl) {
+	nl->peerSb = 0xFF;
+	nl->peerArmed = false;
+	nl->published = false;
+	nl->clockReady = false;
+	nl->pendingCount = 0;
 }
 
 void GBSIONetlinkCreate(struct GBSIONetlink* nl, const struct retro_link_interface* link, unsigned port) {
@@ -311,109 +235,65 @@ void GBSIONetlinkCreate(struct GBSIONetlink* nl, const struct retro_link_interfa
 	nl->d.writeSB = GBSIONetlinkWriteSB;
 	nl->d.writeSC = GBSIONetlinkWriteSC;
 
-	nl->event.context = nl;
-	nl->event.name = "GB SIO Netlink";
-	nl->event.callback = _netlinkEvent;
-	nl->event.priority = 0x31;
+	nl->port.context = nl;
+	nl->port.ask = _ask;
+	nl->port.answered = _answered;
+	nl->port.due = _due;
+	nl->port.dueAt = _dueAt;
+	nl->port.grant = RETRO_LINK_UNBOUNDED;
 
 	nl->link = link;
-	nl->port = port;
-	nl->horizon = GBNL_GRAIN_NORMAL;
-	nl->grain = GBNL_GRAIN_NORMAL;
+	nl->portNumber = port;
+	nl->horizon = GBNL_HORIZON_IDLE;
 	nl->peerSb = 0xFF;
 }
 
 void GBSIONetlinkDestroy(struct GBSIONetlink* nl) {
-	if (nl->attached && nl->link) {
-		nl->link->detach(nl->handle);
-		nl->attached = false;
+	if (nl->port.handle && nl->link) {
+		nl->link->detach(nl->port.handle);
 	}
-	nl->cabled = false;
+	nl->port.handle = NULL;
+	nl->port.grant = RETRO_LINK_UNBOUNDED;
+	nl->peers = 0;
+	nl->selfId = 0;
 }
 
-void GBSIONetlinkRearm(struct GBSIONetlink* nl) {
-	uint32_t grain;
-	uint32_t raw;
-
-	if (!nl->attached || !nl->d.p) {
-		return;
-	}
-	nl->haveRaw = false;
-
-	/* Both grains are powers of two, so the beat is a mask away, and the clock
-	 * wrapping round does not move it. */
-	grain = (uint32_t) nl->grain;
-	raw = (uint32_t) mTimingCurrentTime(&_gb(nl)->timing);
-	mTimingDeschedule(&_gb(nl)->timing, &nl->event);
-	mTimingSchedule(&_gb(nl)->timing, &nl->event, (int32_t) (grain - ((raw - nl->phase) & (grain - 1))));
+bool GBSIONetlinkAttached(const struct GBSIONetlink* nl) {
+	return nl->port.handle != NULL;
 }
 
+/* Called when the driver is installed and again at every reset, from
+ * GBSIOReset. A reset is the console's reset button: the cable stays
+ * plugged in and the link keeps its ticks, its promise, the messages received
+ * and what the peer last said; only this machine's own side starts again. */
 static bool GBSIONetlinkInit(struct GBSIODriver* driver) {
 	struct GBSIONetlink* nl = (struct GBSIONetlink*) driver;
 	if (!nl->link) {
 		return false;
 	}
-
-	if (!nl->attached) {
-		nl->handle = nl->link->attach(nl->port, GBNL_PROTOCOL, GBNL_CLOCK_RATE);
-		if (!nl->handle) {
-			mLOG(GB_SIO, WARN, "netlink: the frontend refused port %u", nl->port);
+	if (!nl->port.handle) {
+		nl->port.handle = nl->link->attach(nl->portNumber, RETRO_LINK_PROTOCOL_GB_SIO, GBNL_CLOCK_RATE);
+		if (!nl->port.handle) {
+			mLOG(GB_SIO, WARN, "netlink: the frontend refused port %u", nl->portNumber);
 			return false;
 		}
-		nl->attached = true;
+		nl->port.grant = RETRO_LINK_UNBOUNDED;
+		nl->promise = 0;
+		nl->lastStamp = 0;
+		nl->fastSeen = false;
+		nl->clockSeen = false;
+		_forgetPeer(nl);
+		_membership(nl);
 	}
-
-	/* A reset puts mGBA's cycle counter back to zero, which would read as an
-	 * enormous jump backwards. Re-anchor instead, keeping the accumulated total
-	 * moving forward so the bus never sees this machine's clock go back. */
-	nl->haveRaw = false;
-	nl->pendingCount = 0;
 	nl->published = false;
-	nl->anchored = false;
-	nl->reannounceUntil = 0;
-	nl->clockReady = false;
 	nl->busy = false;
-	nl->fastSeen = false;
-
-	/* The peer's register goes too. What this holds was learned on a timeline
-	 * that has just been thrown away -- the counter re-anchors here and anything
-	 * queued for this machine is dropped -- so it is a byte from a previous life
-	 * rather than evidence about the wire now.
-	 *
-	 * Not because the line reads 0xFF: the peer is still plugged in and still
-	 * driving it, and real hardware would give whatever its shift register holds.
-	 * It is that gambatte's driver clears this here, and two drivers sharing one
-	 * cable must not disagree about what a reset means.
-	 *
-	 * Costs one transfer. The peer says its register again as soon as it is next
-	 * clocked, because being clocked is itself a change it publishes. No
-	 * assertion on a screen can see a single transfer, so nothing in the probe
-	 * covers this -- it is a parity rule, not a measured bug. */
-	nl->peerSb = 0xFF;
-	nl->peerArmed = false;
-
-	_refreshPeers(nl);
-
-	/* Put the pump on the schedule. GBSIOReset calls GBSIOSetDriver, which comes
-	 * back through here, and by then mTimingClear has taken every event booked
-	 * before it. Miss this and the link looks perfect from outside: the port is
-	 * attached, the bus reports both machines, and not one byte ever crosses. */
-	nl->phase = (uint32_t) mTimingCurrentTime(&_gb(nl)->timing) + (uint32_t) nl->grain;
-	mTimingDeschedule(&_gb(nl)->timing, &nl->event);
-	mTimingSchedule(&_gb(nl)->timing, &nl->event, (int32_t) nl->grain);
 	return true;
 }
 
-/* Off the schedule, but NOT off the bus.
- *
- * GBSIOReset hands the driver back to GBSIOSetDriver, which deinits and inits it
- * again, so this runs on every reset of the machine. Detaching here would take
- * the port off the wire each time a player switched a Game Boy off and on, and
- * put it back on a moment later as a stranger. Leaving the bus is
- * GBSIONetlinkDestroy's job, and retro_unload_game calls it. */
+/* Not off the bus: GBSIOReset deinits and inits the driver on every reset.
+ * Leaving the bus is GBSIONetlinkDestroy's job. */
 static void GBSIONetlinkDeinit(struct GBSIODriver* driver) {
-	struct GBSIONetlink* nl = (struct GBSIONetlink*) driver;
-	mTimingDeschedule(&_gb(nl)->timing, &nl->event);
+	UNUSED(driver);
 }
 
 static void GBSIONetlinkWriteSB(struct GBSIODriver* driver, uint8_t value) {
@@ -425,102 +305,243 @@ static uint8_t GBSIONetlinkWriteSC(struct GBSIODriver* driver, uint8_t value) {
 	struct GBSIONetlink* nl = (struct GBSIONetlink*) driver;
 	struct GB* gb = _gb(nl);
 	bool fast = GBRegisterSCGetClockSpeed(value);
+	uint64_t now;
 
-	if (!nl->attached) {
+	if (!nl->port.handle || !GBLinkPortsInFrame(nl->port.ports)) {
+		nl->published = false;
 		return value;
 	}
-
-	_pump(nl);
-	_applyDue(nl);
+	now = _now(nl);
 
 	if (GBRegisterSCIsEnable(value) && GBRegisterSCIsShiftClock(value)) {
-		/* This machine is driving. GBSIOWriteSC has already booked the
-		 * completion; all that is missing is the byte coming the other way, and
-		 * telling the peer that its own half starts.
-		 *
-		 * Announced a horizon out, not at this instant: the peer may have run as
-		 * far as this machine's published horizon and no further, so a transfer
-		 * stamped there is one it is guaranteed not to have passed. */
+		/* This machine is driving. GBSIOWriteSC has booked the completion; all
+		 * that is missing is the byte coming the other way, and telling the
+		 * peer that its own half starts, a horizon out, where the peer cannot
+		 * have run yet. */
 		nl->fastSeen = fast;
 		if (nl->peers >= 2) {
-			_wire(nl, _now(nl) + nl->horizon, GBNL_CLOCK, gb->memory.io[GB_REG_SB],
-			      fast ? GBNL_FLAG_FAST : 0);
-			/* What the other end had in its register. An unarmed peer reads back
-			 * as the 0xFF of an open line, which is what a Game Boy clocking a
-			 * cable with nothing listening on it gets. */
+			_clocked(nl, now);
+			_wire(nl, now + nl->horizon, GBNL_CLOCK, gb->memory.io[GB_REG_SB], fast ? GBNL_FLAG_FAST : 0);
+			/* An unarmed peer reads back as the 0xFF of an open line. */
 			nl->d.p->pendingSB = nl->peerArmed ? nl->peerSb : 0xFF;
 		} else {
 			nl->d.p->pendingSB = 0xFF;
 		}
 		nl->busy = true;
-		nl->busyUntil = _now(nl) + _transferTicks(nl, fast);
+		nl->busyUntil = now + _transferTicks(nl, fast);
 		nl->published = false;
-	} else if (GBRegisterSCIsEnable(value)) {
-		/* Armed and waiting to be clocked. If a peer has already driven the line
-		 * and this machine's clock has reached it, take that transfer now rather
-		 * than at the next grain -- a game that arms and is clocked in the same
-		 * breath would otherwise lose the byte to the expiry. */
-		nl->published = false;
-		_publish(nl, gb->memory.io[GB_REG_SB], value);
-		if (nl->clockReady && _now(nl) >= nl->clockAt) {
-			_acceptClock(nl);
-		}
+		_publish(nl, 0xFF, 0);
+		GBLinkPortsRebook(nl->port.ports);
 	} else {
 		nl->published = false;
 		_publish(nl, gb->memory.io[GB_REG_SB], value);
+		if (GBRegisterSCIsEnable(value)) {
+			/* A peer that drove the line before this machine armed, within the
+			 * transfer's length, is answered now. */
+			gb->memory.io[GB_REG_SC] = value;
+			if (_acceptClock(nl, now)) {
+				GBLinkPortsRebook(nl->port.ports);
+			}
+		}
 	}
 	return value;
 }
 
-static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
-	struct GBSIONetlink* nl = context;
-	struct GB* gb = _gb(nl);
-	uint64_t now = _now(nl);
-	uint32_t wakeFlags = RETRO_LINK_WAKE_NONE;
-	int32_t step;
+static void _ask(struct GBLinkPort* port, uint64_t now, uint64_t frameEnd, uint64_t* safe, uint64_t* request) {
+	struct GBSIONetlink* nl = port->context;
+	UNUSED(frameEnd);
+	nl->horizon = (_inUse(nl, now) || nl->fastSeen) ? GBNL_HORIZON_IN_USE : GBNL_HORIZON_IDLE;
+	if (nl->promise < now + nl->horizon) {
+		nl->promise = now + nl->horizon;
+	}
+	*safe = nl->promise;
+	*request = now + nl->horizon;
+}
 
-	nl->grain = nl->fastSeen ? GBNL_GRAIN_FAST : GBNL_GRAIN_NORMAL;
-	nl->horizon = nl->grain;
+static void _answered(struct GBLinkPort* port, uint32_t wakeFlags) {
+	struct GBSIONetlink* nl = port->context;
+	uint8_t buf[GBNL_MSG_SIZE];
+	uint64_t tick;
+	unsigned from;
+	size_t len;
 
+	if (wakeFlags & (RETRO_LINK_WAKE_TOPOLOGY | RETRO_LINK_WAKE_DETACHED)) {
+		_membership(nl);
+		_forgetPeer(nl);
+	}
+
+	for (;;) {
+		len = sizeof(buf);
+		if (!nl->link->recv_msg(port->handle, &tick, &from, buf, &len)) {
+			if (!len) {
+				break;
+			}
+			/* A size this driver does not speak is dropped. */
+			if (!nl->link->recv_msg(port->handle, &tick, &from, NULL, &len)) {
+				break;
+			}
+			continue;
+		}
+		if (len != GBNL_MSG_SIZE) {
+			continue;
+		}
+		if (nl->pendingCount >= GBNL_PENDING_MAX) {
+			/* A peer publishes on change, and cannot change this often inside
+			 * one horizon. Dropping is the same on every replay. */
+			mLOG(GB_SIO, WARN, "netlink: inbox full, dropping a message");
+			continue;
+		}
+		nl->pending[nl->pendingCount].tick = tick;
+		nl->pending[nl->pendingCount].type = buf[0];
+		nl->pending[nl->pendingCount].sb = buf[2];
+		nl->pending[nl->pendingCount].flags = buf[3];
+		++nl->pendingCount;
+	}
+}
+
+static void _due(struct GBLinkPort* port, uint64_t now) {
+	struct GBSIONetlink* nl = port->context;
+	unsigned applied = 0;
+
+	while (applied < nl->pendingCount && nl->pending[applied].tick <= now) {
+		_apply(nl, &nl->pending[applied]);
+		++applied;
+	}
+	if (applied) {
+		nl->pendingCount -= applied;
+		memmove(&nl->pending[0], &nl->pending[applied], sizeof(nl->pending[0]) * nl->pendingCount);
+	}
 	if (nl->busy && now >= nl->busyUntil) {
 		nl->busy = false;
 		nl->published = false;
 	}
+	_acceptClock(nl, now);
+	_publishRegisters(nl);
+}
 
-	/* Publish before reading. A peer parked on this core's horizon cannot move
-	 * until it has been told the horizon moved, and it may be sitting on the very
-	 * message this core is about to want. */
-	nl->grant = nl->link->advance(nl->handle, now, now + nl->horizon,
-	                             now + nl->grain, &wakeFlags);
-	nl->anchored = true;
-	_pump(nl);
-	_applyDue(nl);
+static uint64_t _dueAt(const struct GBLinkPort* port) {
+	const struct GBSIONetlink* nl = port->context;
+	uint64_t at = RETRO_LINK_UNBOUNDED;
+	if (nl->pendingCount) {
+		at = nl->pending[0].tick;
+	}
+	if (nl->busy && nl->busyUntil < at) {
+		at = nl->busyUntil;
+	}
+	return at;
+}
 
-	_refreshPeers(nl);
+size_t GBSIONetlinkStateSize(void) {
+	return GBNL_STATE_SIZE;
+}
 
-	/* Say it again for a while after the cable moves. A state published while the
-	 * peer was still off its timeline was dropped on the way, and this machine's
-	 * serial registers may not change again for minutes -- a Game Boy waiting to
-	 * be clocked writes SB and SC once and then does nothing at all. */
-	if (nl->peers >= 2 && now < nl->reannounceUntil) {
-		nl->published = false;
-	}
-	_publish(nl, gb->memory.io[GB_REG_SB], gb->memory.io[GB_REG_SC]);
+/* At a frame edge. The membership is saved to be compared on a load, which
+ * reads it from the bus. */
+void GBSIONetlinkSave(struct GBSIONetlink* nl, uint8_t* out) {
+	struct GBSIO* sio = nl->d.p;
+	struct mTiming* timing = &_gb(nl)->timing;
+	bool booked = mTimingIsScheduled(timing, &sio->event);
+	uint8_t* p = out;
+	unsigned i;
 
-	if (nl->clockReady && now >= nl->clockAt) {
-		_acceptClock(nl);
+	memset(out, 0, GBNL_STATE_SIZE);
+	GBLinkPut32(&p, (uint32_t) nl->selfId);
+	GBLinkPut32(&p, nl->peers);
+	GBLinkPut64(&p, nl->promise);
+	GBLinkPut64(&p, nl->lastStamp);
+	GBLinkPut8(&p, nl->fastSeen);
+	GBLinkPut64(&p, nl->lastClock);
+	GBLinkPut8(&p, nl->clockSeen);
+	GBLinkPut8(&p, nl->peerSb);
+	GBLinkPut8(&p, nl->peerArmed);
+	GBLinkPut8(&p, nl->lastSb);
+	GBLinkPut8(&p, nl->lastFlags);
+	GBLinkPut8(&p, nl->published);
+	GBLinkPut64(&p, nl->busyUntil);
+	GBLinkPut8(&p, nl->busy);
+	GBLinkPut8(&p, nl->clockReady);
+	GBLinkPut64(&p, nl->clockAt);
+	GBLinkPut8(&p, nl->clockSb);
+	GBLinkPut8(&p, nl->clockFast);
+	/* The serial port's transfer, which mGBA's state leaves out. */
+	GBLinkPut8(&p, (uint8_t) sio->remainingBits);
+	GBLinkPut8(&p, sio->pendingSB);
+	GBLinkPut32(&p, (uint32_t) sio->period);
+	GBLinkPut8(&p, booked);
+	GBLinkPut32(&p, booked ? (uint32_t) mTimingUntil(timing, &sio->event) : 0);
+	GBLinkPut8(&p, (uint8_t) nl->pendingCount);
+	for (i = 0; i < nl->pendingCount; ++i) {
+		GBLinkPut64(&p, nl->pending[i].tick);
+		GBLinkPut8(&p, nl->pending[i].type);
+		GBLinkPut8(&p, nl->pending[i].sb);
+		GBLinkPut8(&p, nl->pending[i].flags);
 	}
+}
 
-	step = (int32_t) nl->grain;
-	if (wakeFlags != RETRO_LINK_WAKE_NONE && nl->grant <= now) {
-		step = 1;
+void GBSIONetlinkLoad(struct GBSIONetlink* nl, const uint8_t* in) {
+	struct GBSIO* sio = nl->d.p;
+	struct mTiming* timing = &_gb(nl)->timing;
+	const uint8_t* p = in;
+	int savedId;
+	unsigned savedPeers;
+	bool booked;
+	int32_t until;
+	unsigned i;
+
+	savedId = (int) GBLinkTake32(&p);
+	savedPeers = GBLinkTake32(&p);
+	nl->promise = GBLinkTake64(&p);
+	nl->lastStamp = GBLinkTake64(&p);
+	nl->fastSeen = GBLinkTake8(&p);
+	nl->lastClock = GBLinkTake64(&p);
+	nl->clockSeen = GBLinkTake8(&p);
+	nl->peerSb = GBLinkTake8(&p);
+	nl->peerArmed = GBLinkTake8(&p);
+	nl->lastSb = GBLinkTake8(&p);
+	nl->lastFlags = GBLinkTake8(&p);
+	nl->published = GBLinkTake8(&p);
+	nl->busyUntil = GBLinkTake64(&p);
+	nl->busy = GBLinkTake8(&p);
+	nl->clockReady = GBLinkTake8(&p);
+	nl->clockAt = GBLinkTake64(&p);
+	nl->clockSb = GBLinkTake8(&p);
+	nl->clockFast = GBLinkTake8(&p);
+	sio->remainingBits = GBLinkTake8(&p);
+	sio->pendingSB = GBLinkTake8(&p);
+	sio->period = (int) GBLinkTake32(&p);
+	booked = GBLinkTake8(&p);
+	until = (int32_t) GBLinkTake32(&p);
+	nl->pendingCount = GBLinkTake8(&p);
+	if (nl->pendingCount > GBNL_PENDING_MAX) {
+		nl->pendingCount = GBNL_PENDING_MAX;
 	}
-	if (nl->grant != RETRO_LINK_UNBOUNDED && nl->grant > now && nl->grant - now < (uint64_t) step) {
-		step = (int32_t) (nl->grant - now);
+	for (i = 0; i < nl->pendingCount; ++i) {
+		nl->pending[i].tick = GBLinkTake64(&p);
+		nl->pending[i].type = GBLinkTake8(&p);
+		nl->pending[i].sb = GBLinkTake8(&p);
+		nl->pending[i].flags = GBLinkTake8(&p);
 	}
-	step -= (int32_t) cyclesLate;
-	if (step < 1) {
-		step = 1;
+	mTimingDeschedule(timing, &sio->event);
+	if (booked) {
+		mTimingSchedule(timing, &sio->event, until);
 	}
-	mTimingSchedule(timing, &nl->event, step);
+	nl->port.grant = RETRO_LINK_UNBOUNDED;
+
+	/* What the peer said was said under the membership the state was saved
+	 * with; under another it is forgotten. */
+	if (nl->port.handle) {
+		_membership(nl);
+		if (nl->peers != savedPeers || nl->selfId != savedId) {
+			_forgetPeer(nl);
+		}
+	}
+}
+
+void GBSIONetlinkForget(struct GBSIONetlink* nl) {
+	_forgetPeer(nl);
+	nl->busy = false;
+	nl->port.grant = RETRO_LINK_UNBOUNDED;
+	if (nl->port.handle) {
+		_membership(nl);
+	}
 }

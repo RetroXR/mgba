@@ -465,7 +465,7 @@ static void _irEvent(struct mTiming* timing, void* context, uint32_t cyclesLate)
 
 	_refreshPeers(nl, now);
 	_syncRegister(nl, now);
-	nl->deaf = nl->cable && nl->cable->attached && nl->cable->cabled;
+	nl->deaf = nl->cable && GBSIONetlinkAttached(nl->cable);
 
 	/* The short horizon only with somebody in view. With nobody there is no
 	 * promise to keep, and a machine alone must wake on one beat whatever its

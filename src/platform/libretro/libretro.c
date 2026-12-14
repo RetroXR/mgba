@@ -27,6 +27,7 @@
 #include <mgba-util/vfs.h>
 
 #include "sio_netlink.h"
+#include "gb_link_ports.h"
 #include "gb_sio_netlink.h"
 #include "gb_ir_netlink.h"
 #include "ereader_disk.h"
@@ -77,13 +78,40 @@ static struct mCore* core;
  * peers the bus grants without bound and the driver behaves exactly as an
  * unplugged port does. */
 static const struct retro_link_interface* linkInterface = NULL;
+static struct retro_link_interface linkStore;
 static struct GBASIONetlink netlink;
 static bool netlinkAttached = false;
+
+/* Each platform's port list. Port numbers are the platform's own, so the list
+ * is given in retro_load_game, once the platform is known. */
+static const struct retro_link_port_info gbaLinkPortInfo[] = {
+	{ 0, RETRO_LINK_PROTOCOL_GBA_SIO, "Link cable", 16777216, 4, 0, 0 },
+	{ 1, RETRO_LINK_PROTOCOL_GBA_JOY, "GameCube cable", 16777216, 2, 0, 0 }
+};
+static const struct retro_link_port_info* const gbaLinkPortList[] = {
+	&gbaLinkPortInfo[0], &gbaLinkPortInfo[1], NULL
+};
+#ifdef M_CORE_GB
+static const struct retro_link_port_info gbLinkPortInfo[] = {
+	{ 0, RETRO_LINK_PROTOCOL_GB_SIO, "Link cable", GB_LINK_CLOCK_RATE, 2, 0, 0 }
+};
+static const struct retro_link_port_info* const gbLinkPortList[] = {
+	&gbLinkPortInfo[0], NULL
+};
+#endif
+
+/* While a port is attached, every retro_run covers a fixed span and ends by
+ * emulated time, mid-picture as often as not: it shows the picture that
+ * finished last, copied here as each one finishes. NULL while no port is. */
+static mColor* shownBuffer = NULL;
+static struct mCoreCallbacks linkedCallbacks;
+
 #ifdef M_CORE_GB
 /* The Game Boy's own, on its own driver interface. mGBA's Game Boy is a separate
  * core with a separate serial port, so a Game Boy Advance cable's driver reaches
  * none of it: a lead between two Game Boys run by this core carried nothing at
  * all until this existed. */
+static struct GBLinkPorts gbLinkPorts;
 static struct GBSIONetlink gbNetlink;
 static bool gbNetlinkAttached = false;
 
@@ -395,6 +423,276 @@ static void _doDeferredSetup(void) {
 	deferredSetup = false;
 }
 
+/* The link interface, asked for once the platform, and so the port list, is
+ * known. */
+static void _getLinkInterface(const struct retro_link_port_info* const* ports, unsigned flags) {
+	memset(&linkStore, 0, sizeof(linkStore));
+	linkStore.interface_version = RETRO_LINK_INTERFACE_VERSION;
+	linkStore.ports = ports;
+	linkStore.flags = flags;
+	linkInterface = environCallback(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &linkStore) ? &linkStore : NULL;
+}
+
+static bool _gbLinked(void) {
+#ifdef M_CORE_GB
+	return core->platform(core) == mPLATFORM_GB && GBLinkPortsAttached(&gbLinkPorts);
+#else
+	return false;
+#endif
+}
+
+static bool _linked(void) {
+	return shownBuffer && _gbLinked();
+}
+
+static void _linkedFrameEnded(void* context) {
+	UNUSED(context);
+	if (shownBuffer) {
+		memcpy(shownBuffer, outputBuffer, VIDEO_BUFF_SIZE);
+	}
+}
+
+/* While a port is attached a state ends with this record, then its size and
+ * LINKED_RECORD_MAGIC: the link drivers' state where mGBA's state has no room
+ * for it, the level of each tone channel and the frequencies of the first
+ * three, which mGBA's state leaves out, the audio the core has made that the
+ * frontend has not been given, and the picture being drawn and the one shown.
+ * A frame edge falls mid-picture, and the next frame goes on from both. */
+#define LINKED_RECORD_MAGIC 0x4B4E4C52
+#define LINKED_RECORD_VERSION 1
+#define LINKED_RECORD_HEAD 20
+#define LINKED_PSG_SIZE 316
+#define LINKED_TRAILER_SIZE 8
+
+static void _putLE32(uint8_t** p, int32_t v) {
+	STORE_32LE(v, 0, *p);
+	*p += 4;
+}
+
+static int32_t _takeLE32(const uint8_t** p) {
+	int32_t v;
+	LOAD_32LE(v, 0, *p);
+	*p += 4;
+	return v;
+}
+
+/* Every field of the four tone channels, which mGBA's state gives only in
+ * part: a sweep's countdown, the wave channel's position, the levels and the
+ * noise channel's running sum are left out of it, and a load leaves them as
+ * the machine before it had them. */
+static void _envelope(uint8_t** out, const uint8_t** in, struct GBAudioEnvelope* e) {
+#define FIELD(F) if (out) { _putLE32(out, (int32_t) (F)); } else { (F) = _takeLE32(in); }
+	FIELD(e->length);
+	FIELD(e->duty);
+	FIELD(e->stepTime);
+	FIELD(e->initialVolume);
+	FIELD(e->currentVolume);
+	FIELD(e->direction);
+	FIELD(e->dead);
+	FIELD(e->nextStep);
+}
+
+static void _square(uint8_t** out, const uint8_t** in, struct GBAudioSquareChannel* ch) {
+	FIELD(ch->sweep.shift);
+	FIELD(ch->sweep.time);
+	FIELD(ch->sweep.step);
+	FIELD(ch->sweep.direction);
+	FIELD(ch->sweep.enable);
+	FIELD(ch->sweep.occurred);
+	FIELD(ch->sweep.realFrequency);
+	_envelope(out, in, &ch->envelope);
+	FIELD(ch->control.frequency);
+	FIELD(ch->control.length);
+	FIELD(ch->control.stop);
+	FIELD(ch->lastUpdate);
+	FIELD(ch->index);
+	FIELD(ch->sample);
+}
+
+static void _psgFields(uint8_t** out, const uint8_t** in, struct GBAudio* psg) {
+	unsigned i;
+	_square(out, in, &psg->ch1);
+	_square(out, in, &psg->ch2);
+	FIELD(psg->ch3.size);
+	FIELD(psg->ch3.bank);
+	FIELD(psg->ch3.enable);
+	FIELD(psg->ch3.sample);
+	FIELD(psg->ch3.length);
+	FIELD(psg->ch3.volume);
+	FIELD(psg->ch3.rate);
+	FIELD(psg->ch3.stop);
+	FIELD(psg->ch3.window);
+	FIELD(psg->ch3.readable);
+	FIELD(psg->ch3.nextUpdate);
+	for (i = 0; i < 4; ++i) {
+		FIELD(psg->ch3.wavedata32[i * 2]);
+		FIELD(psg->ch3.wavedata32[i * 2 + 1]);
+	}
+	_envelope(out, in, &psg->ch4.envelope);
+	FIELD(psg->ch4.ratio);
+	FIELD(psg->ch4.frequency);
+	FIELD(psg->ch4.power);
+	FIELD(psg->ch4.stop);
+	FIELD(psg->ch4.length);
+	FIELD(psg->ch4.lfsr);
+	FIELD(psg->ch4.nSamples);
+	FIELD(psg->ch4.samples);
+	FIELD(psg->ch4.lastEvent);
+	FIELD(psg->ch4.sample);
+#undef FIELD
+}
+
+static struct GBAudio* _psg(void) {
+#ifdef M_CORE_GBA
+	if (core->platform(core) == mPLATFORM_GBA) {
+		return &((struct GBA*) core->board)->audio.psg;
+	}
+#endif
+#ifdef M_CORE_GB
+	if (core->platform(core) == mPLATFORM_GB) {
+		return &((struct GB*) core->board)->audio;
+	}
+#endif
+	return NULL;
+}
+
+static size_t _linkedDriverSize(void) {
+#ifdef M_CORE_GB
+	if (_gbLinked()) {
+		return GB_LINK_PORTS_STATE_SIZE + GBSIONetlinkStateSize();
+	}
+#endif
+	return 0;
+}
+
+static size_t _linkedRecordSize(void) {
+	struct mAudioBuffer* buffer;
+	if (!_linked()) {
+		return 0;
+	}
+	buffer = core->getAudioBuffer(core);
+	return LINKED_RECORD_HEAD + LINKED_PSG_SIZE + _linkedDriverSize() + mAudioBufferCapacity(buffer) * buffer->channels * sizeof(int16_t) +
+	       2 * VIDEO_BUFF_SIZE + LINKED_TRAILER_SIZE;
+}
+
+static void _saveLinkedRecord(uint8_t* record) {
+	struct mAudioBuffer* buffer = core->getAudioBuffer(core);
+	size_t capacity = mAudioBufferCapacity(buffer);
+	size_t size = _linkedRecordSize() - LINKED_TRAILER_SIZE;
+	struct GBAudio* psg = _psg();
+	uint8_t* p = record;
+	uint32_t average;
+
+	memset(record, 0, size);
+	memcpy(&average, &audioSamplesPerFrameAvg, sizeof(average));
+	STORE_32LE(LINKED_RECORD_VERSION, 0, record);
+	STORE_32LE(core->platform(core), 4, record);
+	STORE_32LE(average, 8, record);
+	STORE_32LE(capacity, 12, record);
+	STORE_32LE(mAudioBufferAvailable(buffer), 16, record);
+	p += LINKED_RECORD_HEAD;
+	if (psg) {
+		uint8_t* fields = p;
+		_psgFields(&fields, NULL, psg);
+	}
+	p += LINKED_PSG_SIZE;
+#ifdef M_CORE_GB
+	if (_gbLinked()) {
+		GBLinkPortsSave(&gbLinkPorts, p);
+		p += GB_LINK_PORTS_STATE_SIZE;
+		GBSIONetlinkSave(&gbNetlink, p);
+		p += GBSIONetlinkStateSize();
+	}
+#endif
+	mAudioBufferDump(buffer, (int16_t*) p, mAudioBufferAvailable(buffer), 0);
+	p += capacity * buffer->channels * sizeof(int16_t);
+	memcpy(p, outputBuffer, VIDEO_BUFF_SIZE);
+	memcpy(p + VIDEO_BUFF_SIZE, shownBuffer, VIDEO_BUFF_SIZE);
+	STORE_32LE(size, size, record);
+	STORE_32LE(LINKED_RECORD_MAGIC, size + 4, record);
+}
+
+/* The record's size with its trailer, or 0 for a state without one. */
+static size_t _findLinkedRecord(const uint8_t* state, size_t size) {
+	uint32_t magic;
+	uint32_t recordSize;
+	if (size < LINKED_TRAILER_SIZE) {
+		return 0;
+	}
+	LOAD_32LE(recordSize, size - LINKED_TRAILER_SIZE, state);
+	LOAD_32LE(magic, size - 4, state);
+	if (magic != LINKED_RECORD_MAGIC || recordSize > size - LINKED_TRAILER_SIZE) {
+		return 0;
+	}
+	return recordSize + LINKED_TRAILER_SIZE;
+}
+
+static bool _linkedRecordValid(const uint8_t* record, size_t size) {
+	struct mAudioBuffer* buffer = core->getAudioBuffer(core);
+	uint32_t version;
+	uint32_t platform;
+	uint32_t capacity;
+	uint32_t samples;
+	if (size != _linkedRecordSize()) {
+		return false;
+	}
+	LOAD_32LE(version, 0, record);
+	LOAD_32LE(platform, 4, record);
+	LOAD_32LE(capacity, 12, record);
+	LOAD_32LE(samples, 16, record);
+	return version == LINKED_RECORD_VERSION && platform == (uint32_t) core->platform(core) &&
+	       capacity == mAudioBufferCapacity(buffer) && samples <= capacity;
+}
+
+static void _loadLinkedRecord(const uint8_t* record) {
+	struct mAudioBuffer* buffer = core->getAudioBuffer(core);
+	size_t capacity = mAudioBufferCapacity(buffer);
+	struct GBAudio* psg = _psg();
+	const uint8_t* p = record;
+	uint32_t average;
+	uint32_t samples;
+
+	LOAD_32LE(average, 8, record);
+	LOAD_32LE(samples, 16, record);
+	p += LINKED_RECORD_HEAD;
+	if (psg) {
+		const uint8_t* fields = p;
+		_psgFields(NULL, &fields, psg);
+	}
+	p += LINKED_PSG_SIZE;
+#ifdef M_CORE_GB
+	if (_gbLinked()) {
+		GBLinkPortsLoad(&gbLinkPorts, p);
+		p += GB_LINK_PORTS_STATE_SIZE;
+		GBSIONetlinkLoad(&gbNetlink, p);
+		p += GBSIONetlinkStateSize();
+	}
+#endif
+	mAudioBufferClear(buffer);
+	mAudioBufferWrite(buffer, (const int16_t*) p, samples);
+	p += capacity * buffer->channels * sizeof(int16_t);
+	memcpy(outputBuffer, p, VIDEO_BUFF_SIZE);
+	memcpy(shownBuffer, p + VIDEO_BUFF_SIZE, VIDEO_BUFF_SIZE);
+	memcpy(&audioSamplesPerFrameAvg, &average, sizeof(average));
+}
+
+/* A state without the record, taken with no port attached: the link keeps its
+ * ticks and forgets its peers, and the pictures go black with no audio
+ * carried, as a new process would load it. */
+static void _forgetLinkedRecord(void) {
+#ifdef M_CORE_GB
+	if (_gbLinked()) {
+		GBLinkPortsRestart(&gbLinkPorts);
+		if (gbNetlinkAttached) {
+			GBSIONetlinkForget(&gbNetlink);
+		}
+	}
+#endif
+	memset(outputBuffer, 0, VIDEO_BUFF_SIZE);
+	memset(shownBuffer, 0, VIDEO_BUFF_SIZE);
+	mAudioBufferClear(core->getAudioBuffer(core));
+}
+
 unsigned retro_api_version(void) {
 	return RETRO_API_VERSION;
 }
@@ -479,8 +777,6 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
 }
 
 void retro_init(void) {
-	struct retro_link_interface link;
-
 	enum retro_pixel_format fmt;
 #ifdef COLOR_16_BIT
 #ifdef COLOR_5_6_5
@@ -494,15 +790,6 @@ void retro_init(void) {
 	fmt = RETRO_PIXEL_FORMAT_XRGB8888;
 #endif
 	environCallback(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt);
-
-	/* Link interface (libretro/RetroArch#19454). */
-	memset(&link, 0, sizeof(link));
-	link.interface_version = RETRO_LINK_INTERFACE_VERSION;
-	if (environCallback(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link)) {
-		static struct retro_link_interface stored;
-		stored = link;
-		linkInterface = &stored;
-	}
 
 
 	struct retro_input_descriptor inputDescriptors[] = {
@@ -678,10 +965,23 @@ void retro_run(void) {
 		}
 	}
 
-	core->runFrame(core);
+#ifdef M_CORE_GB
+	if (_gbLinked()) {
+		/* A fixed span, ended by emulated time: a Game Boy's own frame
+		 * changes length as its LCD goes off and on. */
+		GBLinkPortsFrameStart(&gbLinkPorts);
+		while (!GBLinkPortsFrameDone(&gbLinkPorts)) {
+			core->runLoop(core);
+		}
+		GBLinkPortsFrameEnd(&gbLinkPorts);
+	} else
+#endif
+	{
+		core->runFrame(core);
+	}
 	unsigned width, height;
 	core->currentVideoSize(core, &width, &height);
-	videoCallback(outputBuffer, width, height, BYTES_PER_PIXEL * 256);
+	videoCallback(shownBuffer ? shownBuffer : outputBuffer, width, height, BYTES_PER_PIXEL * 256);
 
 #ifdef M_CORE_GBA
 	if (core->platform(core) == mPLATFORM_GBA) {
@@ -903,6 +1203,12 @@ static void _setupMaps(struct mCore* core) {
 }
 
 void retro_reset(void) {
+#ifdef M_CORE_GB
+	if (_gbLinked()) {
+		/* The reset button: the cable stays plugged in, and the ticks go on. */
+		GBLinkPortsRestart(&gbLinkPorts);
+	}
+#endif
 	core->reset(core);
 	mRumbleIntegratorReset(&rumble);
 	_setupMaps(core);
@@ -987,6 +1293,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		/* Link cable. Attaching is what tells the bus this machine's serial
 		 * hardware is live; the frontend decides separately what it is cabled
 		 * to, so this is safe whether or not anything ever connects. */
+		_getLinkInterface(gbaLinkPortList, 0);
 		if (linkInterface && _linkWanted()) {
 			GBASIONetlinkCreate(&netlink, linkInterface, 0);
 			GBASIOSetDriver(&((struct GBA*) core->board)->sio, &netlink.d);
@@ -1012,21 +1319,14 @@ bool retro_load_game(const struct retro_game_info* game) {
 		/* Link cable. Attaching is what tells the bus this machine's serial
 		 * hardware is live; the frontend decides separately what it is cabled
 		 * to, so this is safe whether or not anything ever connects. */
+		_getLinkInterface(gbLinkPortList, 0);
+		GBLinkPortsInit(&gbLinkPorts, linkInterface);
+		GBLinkPortsSetBoard(&gbLinkPorts, core->board);
 		if (linkInterface && _linkWanted()) {
 			GBSIONetlinkCreate(&gbNetlink, linkInterface, 0);
+			GBLinkPortsAdd(&gbLinkPorts, &gbNetlink.port);
 			GBSIOSetDriver(&((struct GB*) core->board)->sio, &gbNetlink.d);
 			gbNetlinkAttached = true;
-		}
-
-		/* Infrared. Installed for every Game Boy and joined to the bus only by
-		 * one that turns out to have the port, which is not known until the
-		 * machine is reset and its model chosen. It is handed the cable's driver
-		 * so it can tell when that is carrying somebody: a machine waits on one
-		 * bus, never two. */
-		if (linkInterface) {
-			GBIRNetlinkCreate(&gbIrNetlink, linkInterface, 1, gbNetlinkAttached ? &gbNetlink : NULL);
-			GBSetInfraredDriver((struct GB*) core->board, &gbIrNetlink.d);
-			gbIrNetlinkAttached = true;
 		}
 #endif
 	}
@@ -1158,6 +1458,14 @@ bool retro_load_game(const struct retro_game_info* game) {
 	core->reset(core);
 	_setupMaps(core);
 
+	if (_gbLinked()) {
+		shownBuffer = malloc(VIDEO_BUFF_SIZE);
+		memset(shownBuffer, 0xFF, VIDEO_BUFF_SIZE);
+		memset(&linkedCallbacks, 0, sizeof(linkedCallbacks));
+		linkedCallbacks.videoFrameEnded = _linkedFrameEnded;
+		core->addCoreCallbacks(core, &linkedCallbacks);
+	}
+
 #ifdef M_CORE_GBA
 	/* The e-Reader's card slot, as removable media. Published only for a cart
 	 * the override table gave HW_EREADER, and only after reset, because that is
@@ -1199,6 +1507,8 @@ void retro_unload_game(void) {
 	EReaderDiskReset();
 	mCoreConfigDeinit(&core->config);
 	core->deinit(core);
+	free(shownBuffer);
+	shownBuffer = NULL;
 	mappedMemoryFree(data, dataSize);
 	data = 0;
 	mappedMemoryFree(savedata, GBA_SIZE_FLASH1M);
@@ -1213,7 +1523,7 @@ size_t retro_serialize_size(void) {
 	mCoreSaveStateNamed(core, vfm, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
 	size_t size = vfm->size(vfm);
 	vfm->close(vfm);
-	return size;
+	return size + _linkedRecordSize();
 }
 
 bool retro_serialize(void* data, size_t size) {
@@ -1222,15 +1532,19 @@ bool retro_serialize(void* data, size_t size) {
 	}
 	struct VFile* vfm = VFileMemChunk(NULL, 0);
 	mCoreSaveStateNamed(core, vfm, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
-	if ((ssize_t) size > vfm->size(vfm)) {
-		size = vfm->size(vfm);
-	} else if ((ssize_t) size < vfm->size(vfm)) {
+	size_t recordSize = _linkedRecordSize();
+	if ((ssize_t) size > vfm->size(vfm) + (ssize_t) recordSize) {
+		size = vfm->size(vfm) + recordSize;
+	} else if ((ssize_t) size < vfm->size(vfm) + (ssize_t) recordSize) {
 		vfm->close(vfm);
 		return false;
 	}
 	vfm->seek(vfm, 0, SEEK_SET);
-	vfm->read(vfm, data, size);
+	vfm->read(vfm, data, size - recordSize);
 	vfm->close(vfm);
+	if (recordSize) {
+		_saveLinkedRecord((uint8_t*) data + size - recordSize);
+	}
 	return true;
 }
 
@@ -1238,23 +1552,23 @@ bool retro_unserialize(const void* data, size_t size) {
 	if (deferredSetup) {
 		_doDeferredSetup();
 	}
-	struct VFile* vfm = VFileFromConstMemory(data, size);
+	size_t recordSize = _findLinkedRecord(data, size);
+	const uint8_t* record = (const uint8_t*) data + size - recordSize;
+	bool linked = _linked();
+	/* A record this core cannot take is refused before anything is loaded. */
+	if (linked && recordSize && !_linkedRecordValid(record, recordSize)) {
+		return false;
+	}
+	struct VFile* vfm = VFileFromConstMemory(data, size - recordSize);
 	bool success = mCoreLoadStateNamed(core, vfm, SAVESTATE_RTC);
 	vfm->close(vfm);
-#ifdef M_CORE_GB
-	/* A Game Boy's loaded state clears the schedule and puts back only what
-	 * the state holds, which is neither link driver's pump. Without this the
-	 * port stays on the bus and never rendezvouses again, and it is the machine
-	 * at the other end that stops. */
-	if (success && core->platform(core) == mPLATFORM_GB) {
-		if (gbNetlinkAttached) {
-			GBSIONetlinkRearm(&gbNetlink);
-		}
-		if (gbIrNetlinkAttached) {
-			GBIRNetlinkRearm(&gbIrNetlink);
+	if (success && linked) {
+		if (recordSize) {
+			_loadLinkedRecord(record);
+		} else {
+			_forgetLinkedRecord();
 		}
 	}
-#endif
 	return success;
 }
 
