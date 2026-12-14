@@ -86,10 +86,11 @@ static bool netlinkAttached = false;
 /* Each platform's port list. Port numbers are the platform's own, so the list
  * is given in retro_load_game, once the platform is known. */
 static const struct retro_link_port_info gbaLinkPortInfo[] = {
-	{ 0, RETRO_LINK_PROTOCOL_GBA_SIO, "Link cable", 16777216, 4, 0, 0 }
+	{ 0, RETRO_LINK_PROTOCOL_GBA_SIO, "Link cable", 16777216, 4, 0, 0 },
+	{ 1, RETRO_LINK_PROTOCOL_GBA_JOY, "GameCube cable", 16777216, 2, 0, 0 }
 };
 static const struct retro_link_port_info* const gbaLinkPortList[] = {
-	&gbaLinkPortInfo[0], NULL
+	&gbaLinkPortInfo[0], &gbaLinkPortInfo[1], NULL
 };
 #ifdef M_CORE_GB
 static const struct retro_link_port_info gbLinkPortInfo[] = {

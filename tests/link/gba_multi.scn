@@ -13,6 +13,9 @@ console 1 core=mgba rom=multi
 input 0 0 gba_multi_c0.inp
 input 1 0 gba_multi_c1.inp
 0 cable 0:0 1:0
+# The GameCube ports (gba-joy) joined too, so each console advances both
+# ports together; a GBA only answers a GameCube there, so nothing crosses.
+0 cable 0:1 1:1
 # Word 0 is the parent's, word 1 the child's; 0x02000008 counts the
 # transfers that brought the other console's word.
 200 checkpoint linked

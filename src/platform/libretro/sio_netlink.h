@@ -67,7 +67,8 @@ enum GBASIONetlinkFrame {
  * to live in the frontend and the cores have to reach it through
  * RETRO_ENVIRONMENT_GET_LINK_INTERFACE.
  *
- * Multiplayer AND normal mode are carried; UART and JOY are not.
+ * Multiplayer AND normal mode are carried, and JOY on a port of its own;
+ * UART is not.
  *
  * Normal mode is what single-cartridge play runs over: the host sends a client
  * with no cartridge at all a program to run out of its RAM, in 32-bit words.
@@ -90,6 +91,35 @@ struct GBASIONetlink {
 	 * for a core that does everything on one. This holds for any of them. */
 	retro_link_port_t *handle;
 	bool attached;
+
+	/* The GameCube cable, on a port of its own.
+	 *
+	 * A GBA has one EXT socket and what is in it decides who it talks to: a link
+	 * lead to another handheld, or a GameCube lead to a console that treats it as
+	 * a controller with a screen. The two speak nothing in common -- one is a
+	 * symmetric exchange between equals, the other is a bus where the GameCube
+	 * asks and the GBA answers -- so they carry different protocol ids and the
+	 * bus refuses to join one to the other, which is the same refusal the room's
+	 * plug groups make with the sockets.
+	 *
+	 * Two bus ports rather than one because the id is fixed at attach and this
+	 * machine cannot know which lead someone is about to push in. The room picks
+	 * by seating a cable against one port or the other. */
+	unsigned joyPort;
+	retro_link_port_t *joyHandle;
+	bool joyAttached;
+	unsigned joyPeers;
+	/* This port's index on its bus, which a reply carries. */
+	unsigned joyIndex;
+	/* The port's promise, never lowered, and its latest grant. Both ports
+	 * advance together, and the machine runs to the lower grant. */
+	uint64_t joyPublishedSafeUntil;
+	uint64_t joyGrant;
+	/* The GameCube's commands taken off the bus, in landing order, and the
+	 * event that answers each at its landing tick. */
+	struct mTimingEvent joyQueueEvent;
+	struct GBASIONetlinkQueued joyQueue[GBA_NETLINK_MAX_QUEUED];
+	unsigned joyQueueCount;
 
 	/* Index on the bus. Player 0 owns the clock and is the only one that may
 	 * originate a transfer, matching real hardware. */
@@ -182,20 +212,20 @@ struct GBASIONetlink {
 	bool frameEdgeKnown;
 	uint64_t frameEnd;
 
-	/* The port's latest grant, and the local tick the latest advance
-	 * reported, which may only go back across a reset. */
+	/* The link cable port's latest grant, and the local tick the latest
+	 * advance reported for both ports, which may only go back across a reset. */
 	uint64_t grant;
 	uint64_t reportedLocal;
 	bool reportedLocalKnown;
-	/* The latest tick the link event may fall due at: the grant, or one cycle
-	 * on when the machine already stands past it. */
+	/* The latest tick the link event may fall due at: the lower grant, or one
+	 * cycle on when the machine already stands past it. */
 	uint64_t eventLimit;
 
-	/* The advance being made. A state saved
+	/* The advance being made, the link cable's entry first. A state saved
 	 * while it waits holds it, with the tick and lateness of the link event
 	 * that made it, whose work goes on after it; a load of that state sets
 	 * resume until the next retro_run makes the advance again. */
-	struct GBASIONetlinkAdvance advance[1];
+	struct GBASIONetlinkAdvance advance[2];
 	unsigned advanceCount;
 	bool advancing;
 	bool resume;
