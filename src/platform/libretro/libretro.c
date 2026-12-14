@@ -497,6 +497,7 @@ void retro_init(void) {
 
 	/* Link interface (libretro/RetroArch#19454). */
 	memset(&link, 0, sizeof(link));
+	link.interface_version = RETRO_LINK_INTERFACE_VERSION;
 	if (environCallback(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link)) {
 		static struct retro_link_interface stored;
 		stored = link;

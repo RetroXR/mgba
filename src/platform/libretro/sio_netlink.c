@@ -471,7 +471,7 @@ static void _sendTo(struct GBASIONetlink* nl, uint64_t tick, unsigned to, uint8_
 	msg[1] = (uint8_t) nl->selfId;
 	_write32(&msg[4], a);
 	_write32(&msg[8], b);
-	nl->link->send(nl->handle, tick, to, msg, sizeof(msg));
+	nl->link->send_msg(nl->handle, tick, to, msg, sizeof(msg));
 }
 
 /* The earliest tick this core may make something happen at. Deferring an
@@ -706,7 +706,7 @@ static void _answerJoy(struct GBASIONetlink* nl, const uint8_t* msg, uint64_t ti
 	reply[1] = (uint8_t) nl->selfId;
 	reply[4] = (uint8_t) sent;
 	memcpy(&reply[5], buffer, (size_t) sent);
-	nl->link->send(nl->joyHandle, tick + (uint64_t) (bits * JOY_CYCLES_PER_BIT),
+	nl->link->send_msg(nl->joyHandle, tick + (uint64_t) (bits * JOY_CYCLES_PER_BIT),
 	               RETRO_LINK_BROADCAST, reply, sizeof(reply));
 }
 
@@ -719,7 +719,7 @@ static void _pumpJoy(struct GBASIONetlink* nl) {
 	unsigned from;
 	size_t len = sizeof(msg);
 
-	while (nl->link->recv(nl->joyHandle, &tick, &from, msg, &len)) {
+	while (nl->link->recv_msg(nl->joyHandle, &tick, &from, msg, &len)) {
 		if (len == NL_MSG_SIZE && msg[0] == NL_JOY_CMD) {
 			_answerJoy(nl, msg, tick);
 		}
@@ -761,7 +761,7 @@ static void _pump(struct GBASIONetlink* nl, uint32_t cyclesLate) {
 		return;
 	}
 
-	while (nl->link->recv(nl->handle, &tick, &from, msg, &len)) {
+	while (nl->link->recv_msg(nl->handle, &tick, &from, msg, &len)) {
 		if (len == NL_MSG_SIZE) {
 			_handleMessage(nl, msg, tick, from, cyclesLate);
 			_latchPendingStart(nl);

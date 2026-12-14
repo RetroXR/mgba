@@ -110,7 +110,7 @@ static void _wire(struct GBSIONetlink* nl, uint64_t tick, uint8_t type, uint8_t 
 	msg[1] = (uint8_t) nl->selfId;
 	msg[2] = sb;
 	msg[3] = flags;
-	nl->link->send(nl->handle, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+	nl->link->send_msg(nl->handle, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
 }
 
 /* Say what this machine's serial port is holding, if it has changed.
@@ -220,7 +220,7 @@ static void _pump(struct GBSIONetlink* nl) {
 		return;
 	}
 
-	while (nl->link->recv(nl->handle, &tick, &from, buf, &len)) {
+	while (nl->link->recv_msg(nl->handle, &tick, &from, buf, &len)) {
 		if (len == GBNL_MSG_SIZE) {
 			struct GBSIONetlinkMessage msg;
 			msg.tick = tick;

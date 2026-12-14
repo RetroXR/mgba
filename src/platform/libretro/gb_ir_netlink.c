@@ -169,7 +169,7 @@ static void _wire(struct GBIRNetlink* nl, uint64_t now, bool on) {
 	msg[0] = GBIR_LEVEL;
 	msg[1] = (uint8_t) nl->selfId;
 	msg[2] = on ? 1 : 0;
-	nl->link->send(nl->handle, stamp, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+	nl->link->send_msg(nl->handle, stamp, RETRO_LINK_BROADCAST, msg, sizeof(msg));
 }
 
 static void _setLed(struct GBIRNetlink* nl, uint64_t now, bool on) {
@@ -249,7 +249,7 @@ static void _pump(struct GBIRNetlink* nl) {
 	unsigned from;
 	size_t len = sizeof(buf);
 
-	while (nl->link->recv(nl->handle, &tick, &from, buf, &len)) {
+	while (nl->link->recv_msg(nl->handle, &tick, &from, buf, &len)) {
 		if (len == GBIR_MSG_SIZE && buf[0] == GBIR_LEVEL) {
 			struct GBIRNetlinkEdge edge;
 			edge.tick = tick;
