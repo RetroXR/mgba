@@ -1,0 +1,40 @@
+# Two Game Boy Colors trade their Super Mario Bros. Deluxe rankings over the
+# infrared port (gbc-ir), with the link cable (gb-sio) plugged in as well, so
+# each console advances two ports together, on mGBA's Game Boy core. Each
+# opens RECORDS and chooses Trade; console 0 presses A first and sends,
+# console 1 answers and sends its own. The game runs at double speed and
+# times each flash with its own instructions. Both keep the merged ranking;
+# then the infrared ports are turned away from each other and back, and
+# console 1 is reset.
+#
+# RetroArch's samples/link/proofs/gb/infrared.scn for Super Mario Bros.
+# Deluxe (USA, Europe) (Rev 2), whose .gbc has the SHA-1
+# 254f2254e9d54e2501e3e4ebe09491e03573a6a4.
+#
+# Binds: mgba, the core; smbdx, the game.
+console 0 core=mgba rom=smbdx
+console 1 core=mgba rom=smbdx
+option 0 mgba_gb_model Game Boy Color
+option 1 mgba_gb_model Game Boy Color
+input 0 0 gbc_smbdx_c0.inp
+input 1 0 gbc_smbdx_c1.inp
+0 cable 0:0 1:0
+0 cable 0:1 1:1
+# Second place, the first letter of its name: P of PEACH before the trade,
+# L of the other console's LUIGI after it, in work RAM bank 7 (mGBA maps
+# banks 2-7 from 0x10000) and then in the save.
+1100 checkpoint ready
+1100 expect 0 addr 88077 233
+1100 expect 1 addr 88077 233
+1169 save mid
+1169 checkpoint in_flight
+1230 checkpoint traded
+1230 expect 0 addr 88077 229
+1230 expect 1 addr 88077 229
+1450 checkpoint kept
+1450 expect 0 save 525 229
+1450 expect 1 save 525 229
+1470 uncable 0:1
+1500 cable 0:1 1:1
+1530 reset 1
+1650 end

@@ -5,61 +5,28 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 #include "gb_ir_netlink.h"
 
-#include "gb_sio_netlink.h"
-
 #include <mgba/internal/gb/gb.h>
 #include <mgba/internal/gb/io.h>
 
-/* Names the emulated wire, and keeps it apart from the link cable's: the two
- * share a bus implementation and nothing else. Byte for byte what gambatte's
- * driver calls it. */
-#define GBIR_PROTOCOL "gbc-ir"
+/* How late a flash arrives, and how often two units in use rendezvous: 15
+ * microseconds. Every edge is late by the same amount, which no receiver can
+ * see in the length of a flash; what it must not be is as long as a flash.
+ * Two machines run by one frontend are in step, each taking its interrupts as
+ * the other does, so a delay moves every flash against that work: Super Mario
+ * Bros. Deluxe, at double speed, sends 56-microsecond flashes and looks for
+ * one every 57, and stops catching the first once it is 26 microseconds late.
+ * The same value as gambatte's. */
+#define GBIR_LATENCY 128ull
 
-/* The Game Boy's timing rate: see GBNL_CLOCK_RATE. */
-#define GBIR_CLOCK_RATE 8388608ull
-
-/* How late a flash arrives, and how often two units in use rendezvous: 122
- * microseconds, which is 512 cycles of an undoubled CPU.
- *
- * Light takes no time and this is not light, so it is as small as it can be
- * afforded. Every edge is late by the same amount, which no receiver can see;
- * what a game CAN see is its partner's answers arriving twice this late, once
- * for each direction. The protocols leave room for that because the hardware
- * needed it -- Pokemon waits two milliseconds before it answers and eight before
- * it gives up -- and a game polling the port from a timer interrupt cannot
- * resolve much under thirty microseconds to begin with.
- *
- * Smaller is a rendezvous between two emulation threads that much more often. */
-#define GBIR_LATENCY 1024ull
-
-/* The horizon of a port nobody is using, about two milliseconds. A promise this
- * long is still standing when the port wakes, and is what the first flash after
- * that has to wait out -- once, at the head of a conversation, where every
- * protocol is waiting for a button to be pressed anyway. */
+/* The horizon of a port nobody is using, about two milliseconds. A promise
+ * this long still stands when the port wakes, and the first burst after it
+ * goes out as late as the promise reaches. Both ends of a symmetric protocol
+ * listen before either flashes, which keeps their ports in use. */
 #define GBIR_IDLE_HORIZON 16384ull
 
 /* How long after its last flash a port still counts as in use: an eighth of a
- * second. A unit that only ever transmits never switches its receiver on, so the
- * LED itself has to keep the horizon short between one flash and the next. Also
- * the silence across which an edge may go back to the ordinary latency. */
+ * second. Also the silence across which an edge may go back to the latency. */
 #define GBIR_HOLD 1048576ull
-
-/* How long a lit LED keeps being announced after the view changes. A message to
- * a peer that has not rendezvoused since the bus was rebuilt has nowhere to land
- * and is dropped, and an LED left on says nothing further by itself. Counted on
- * this machine's own clock, never by whether an answer came: see GBSIONetlink. */
-#define GBIR_REANNOUNCE (8 * GBIR_IDLE_HORIZON)
-
-/* How soon to look again when a rendezvous came back with news and no room to
- * run: one cycle of an undoubled CPU. Never an odd tick -- a halted Game Boy is
- * moved from event to event, and one landing half way through a cycle would
- * leave the machine half a cycle out for good. */
-#define GBIR_RETRY 2
-
-/* Further than two readings of the clock can be apart, since one is taken at
- * every rendezvous. Anything longer is the clock having been replaced under
- * this driver by a loaded state, which is not time passing. */
-#define GBIR_DISCONTINUITY (1 << 22)
 
 enum {
 	GBIR_LEVEL = 1
@@ -67,66 +34,32 @@ enum {
 
 #define GBIR_MSG_SIZE 8
 
+#define GBIR_ENTRY_SIZE (8 + 2)
+#define GBIR_HEAD_SIZE (4 + 4 + 8 + 8 + 1 + 1 + 1 + 8 + 8 + 1 + 4 + 4)
+#define GBIR_STATE_SIZE (GBIR_HEAD_SIZE + GBIR_EDGE_MAX * GBIR_ENTRY_SIZE)
+
 static bool GBIRNetlinkInit(struct GBInfraredDriver* driver);
 static void GBIRNetlinkDeinit(struct GBInfraredDriver* driver);
 static void GBIRNetlinkWriteRP(struct GBInfraredDriver* driver, uint8_t value);
 static bool GBIRNetlinkReadLight(struct GBInfraredDriver* driver);
-static void _irEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
 
-/* The port is a Game Boy Color's. An original Game Boy has none, and neither has
- * a Game Boy Advance, which runs these games and leaves the window out. Asked of
- * the model as it stands, because a Game Boy Color that has dropped into its
- * compatibility mode for an older game has put the register out of reach. */
+static void _ask(struct GBLinkPort* port, uint64_t now, uint64_t frameEnd, uint64_t* safe, uint64_t* request);
+static void _answered(struct GBLinkPort* port, uint32_t wakeFlags);
+static void _due(struct GBLinkPort* port, uint64_t now);
+static uint64_t _dueAt(const struct GBLinkPort* port);
+
+/* The port is a Game Boy Color's. An original Game Boy has none, and neither
+ * has a Game Boy Advance running a Game Boy game. */
 static bool _hasPort(const struct GB* gb) {
 	return gb->model == GB_MODEL_CGB || gb->model == GB_MODEL_SCGB;
 }
 
 static uint64_t _now(struct GBIRNetlink* nl) {
-	int32_t raw = mTimingCurrentTime(&nl->d.p->timing);
-	int32_t delta;
-
-	if (!nl->haveRaw) {
-		nl->haveRaw = true;
-		nl->lastRaw = raw;
-		return nl->nowBase;
-	}
-
-	/* Signed difference, so the int32 wrapping round is just another step
-	 * forward. */
-	delta = raw - nl->lastRaw;
-	nl->lastRaw = raw;
-	if (delta > 0 && delta < GBIR_DISCONTINUITY) {
-		nl->nowBase += (uint64_t) delta;
-	}
-	return nl->nowBase;
+	return GBLinkPortsNow(nl->port.ports);
 }
 
-/* How long until this machine's own clock next reads a multiple of `period`.
- *
- * The driver wakes on that grid rather than a fixed step from wherever it last
- * ran, and the reason is a loaded state. The clock is part of the state and
- * this driver's place on the schedule is not, so a step counted from the load
- * would put the machine on a different beat from the one that never loaded --
- * and those two are exactly what rollback netplay runs side by side and
- * expects to agree. Counted off the clock, both land on the same ticks.
- *
- * `period` is a power of two, which is also what makes the clock wrapping
- * round harmless. */
-static int32_t _untilGrid(const struct GBIRNetlink* nl, uint32_t period) {
-	uint32_t raw = (uint32_t) mTimingCurrentTime(&nl->d.p->timing);
-	return (int32_t) (period - (raw & (period - 1)));
-}
-
-/* A step that is short of the grid, made safe to schedule: never odd, for the
- * reason given at GBIR_RETRY, and never nothing. */
-static int32_t _evenStep(int32_t step) {
-	step &= ~1;
-	return step < GBIR_RETRY ? GBIR_RETRY : step;
-}
-
-/* Either half of the port: the receiver switched on, or the LED lit. And for a
- * while after a flash, because a unit that only transmits writes nothing but
- * that one bit and is dark between flashes. */
+/* Either half of the port in use: the receiver switched on, the LED lit, or
+ * a flash not long ago. */
 static bool _hot(const struct GBIRNetlink* nl, uint64_t now) {
 	if (nl->rp & 0xC1) {
 		return true;
@@ -138,28 +71,13 @@ static void _wire(struct GBIRNetlink* nl, uint64_t now, bool on) {
 	uint8_t msg[GBIR_MSG_SIZE];
 	uint64_t stamp;
 
-	/* Nothing may be sent before this machine has rendezvoused since the bus was
-	 * last rebuilt: see GBSIONetlink. Asking for nothing is granted at once,
-	 * whatever anybody else is doing. */
-	if (!nl->anchored) {
-		uint64_t safe = now + nl->horizon;
-		if (safe < nl->promised) {
-			safe = nl->promised;
-		}
-		nl->grant = nl->link->advance(nl->handle, now, safe, 0, NULL);
-		nl->promised = safe;
-		nl->anchored = true;
+	/* The promise may reach further than the latency, if it was made while the
+	 * port was idle. Then the delay grows to meet it and stays grown: this
+	 * edge and the next must be moved by the same amount. */
+	if (now + nl->delay < nl->promise) {
+		nl->delay = nl->promise - now;
 	}
-
-	/* The promise made to the bus has to be kept, and it may reach further than
-	 * the latency if it was made while the port was idle. Then the delay grows to
-	 * meet it and stays grown: this edge and the next must be moved by the same
-	 * amount. */
 	stamp = now + nl->delay;
-	if (stamp < nl->promised) {
-		nl->delay = nl->promised - now;
-		stamp = nl->promised;
-	}
 	if (stamp < nl->lastStamp) {
 		stamp = nl->lastStamp;
 	}
@@ -169,70 +87,26 @@ static void _wire(struct GBIRNetlink* nl, uint64_t now, bool on) {
 	msg[0] = GBIR_LEVEL;
 	msg[1] = (uint8_t) nl->selfId;
 	msg[2] = on ? 1 : 0;
-	nl->link->send_msg(nl->handle, stamp, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+	nl->link->send_msg(nl->port.handle, stamp, RETRO_LINK_BROADCAST, msg, sizeof(msg));
 }
 
-static void _setLed(struct GBIRNetlink* nl, uint64_t now, bool on) {
-	if (on == nl->led) {
+/* Sends the LED's state when it is not what the peers last heard, and only
+ * inside a frame. */
+static void _tell(struct GBIRNetlink* nl) {
+	if (!nl->port.handle || nl->peers < 2 || nl->told == nl->led || !GBLinkPortsInFrame(nl->port.ports)) {
 		return;
 	}
-	nl->led = on;
-
-	/* A new burst, if the last edge was long enough ago that nothing can be
-	 * timing the gap between the two. */
-	if (!nl->edgeSeen || now - nl->lastEdge >= GBIR_HOLD) {
-		nl->delay = GBIR_LATENCY;
-	}
-	nl->edgeSeen = true;
-	nl->lastEdge = now;
-
-	if (nl->attached && nl->peers >= 2) {
-		_wire(nl, now, on);
-	}
-}
-
-/* RP as the machine holds it, whoever put it there.
- *
- * A write comes through the driver; a reset and a loaded state do not, and both
- * replace the register. An LED left lit in another machine's eyes by a register
- * that no longer says so would stay lit for ever, so every rendezvous looks. */
-static void _syncRegister(struct GBIRNetlink* nl, uint64_t now) {
-	const struct GB* gb = nl->d.p;
-	uint8_t rp = _hasPort(gb) ? (gb->memory.io[GB_REG_RP] & 0xC1) : 0;
-
-	nl->rp = rp;
-	_setLed(nl, now, rp & 1);
+	nl->told = nl->led;
+	_wire(nl, _now(nl), nl->led);
 }
 
 static void _apply(struct GBIRNetlink* nl, const struct GBIRNetlinkEdge* edge) {
 	uint32_t bit = 1u << (edge->from < 31 ? edge->from : 31);
-
 	if (edge->on) {
 		nl->lit |= bit;
 	} else {
 		nl->lit &= ~bit;
 	}
-}
-
-static void _queue(struct GBIRNetlink* nl, const struct GBIRNetlinkEdge* edge) {
-	if (nl->edgeCount >= GBIR_EDGE_MAX) {
-		/* A peer cannot have flashed this often inside one horizon, so this is
-		 * the reasoning being wrong rather than the buffer being small. The
-		 * oldest edge is acted on early to make room, which keeps the LED's final
-		 * state right at the cost of when it got there, and it is said once. How
-		 * many messages have arrived by a rendezvous is fixed by the grants, so
-		 * even this is the same on two peers replaying it. */
-		if (!nl->overflowed) {
-			nl->overflowed = true;
-			mLOG(GB_IO, WARN, "Infrared: more edges waiting than the horizon should allow;"
-			     " acting on the oldest early");
-		}
-		_apply(nl, &nl->edges[nl->edgeHead]);
-		nl->edgeHead = (nl->edgeHead + 1) % GBIR_EDGE_MAX;
-		--nl->edgeCount;
-	}
-	nl->edges[(nl->edgeHead + nl->edgeCount) % GBIR_EDGE_MAX] = *edge;
-	++nl->edgeCount;
 }
 
 static void _applyDue(struct GBIRNetlink* nl, uint64_t now) {
@@ -243,45 +117,33 @@ static void _applyDue(struct GBIRNetlink* nl, uint64_t now) {
 	}
 }
 
-static void _pump(struct GBIRNetlink* nl) {
-	uint8_t buf[GBIR_MSG_SIZE];
-	uint64_t tick;
-	unsigned from;
-	size_t len = sizeof(buf);
-
-	while (nl->link->recv_msg(nl->handle, &tick, &from, buf, &len)) {
-		if (len == GBIR_MSG_SIZE && buf[0] == GBIR_LEVEL) {
-			struct GBIRNetlinkEdge edge;
-			edge.tick = tick;
-			edge.from = (uint8_t) (from < 255 ? from : 255);
-			edge.on = buf[2] & 1;
-			/* Not while deaf: a port that waits for nobody is told things when
-			 * it is told them, and is not listening anyway. */
-			++nl->edgesIn;
-			if (!nl->deaf && tick < nl->nowBase) {
-				++nl->edgesLate;
-				if (nl->nowBase - tick > nl->worstLate) {
-					nl->worstLate = nl->nowBase - tick;
-				}
-			}
-			_queue(nl, &edge);
+static void _queue(struct GBIRNetlink* nl, const struct GBIRNetlinkEdge* edge) {
+	if (nl->edgeCount >= GBIR_EDGE_MAX) {
+		/* A peer cannot flash this often inside one horizon. The oldest edge
+		 * is acted on early to make room, which how many edges a grant made
+		 * receivable decides, the same on every replay. */
+		if (!nl->overflowed) {
+			nl->overflowed = true;
+			mLOG(GB_IO, WARN, "Infrared: more edges waiting than the horizon should allow");
 		}
-		len = sizeof(buf);
+		_apply(nl, &nl->edges[nl->edgeHead]);
+		nl->edgeHead = (nl->edgeHead + 1) % GBIR_EDGE_MAX;
+		--nl->edgeCount;
 	}
+	nl->edges[(nl->edgeHead + nl->edgeCount) % GBIR_EDGE_MAX] = *edge;
+	++nl->edgeCount;
 }
 
 static void _forgetPeers(struct GBIRNetlink* nl) {
 	nl->lit = 0;
 	nl->edgeHead = 0;
 	nl->edgeCount = 0;
+	nl->told = false;
 }
 
-static void _refreshPeers(struct GBIRNetlink* nl, uint64_t now) {
-	unsigned was = nl->peers;
+static void _membership(struct GBIRNetlink* nl) {
 	unsigned count = 0;
-	int id;
-
-	id = nl->link->peers(nl->handle, &count);
+	int id = nl->link->peers(nl->port.handle, &count);
 	if (id < 0) {
 		nl->selfId = 0;
 		nl->peers = 0;
@@ -289,52 +151,43 @@ static void _refreshPeers(struct GBIRNetlink* nl, uint64_t now) {
 		nl->selfId = id;
 		nl->peers = count;
 	}
+}
 
-	if (nl->peers != was) {
-		/* Forget who was lit, and say so again if this machine is. What was in
-		 * view a moment ago is not evidence about what is in view now, and a unit
-		 * that came into view since has never been told anything. */
-		_forgetPeers(nl);
-		nl->anchored = false;
-		nl->reannounceUntil = now + GBIR_REANNOUNCE;
-		mLOG(GB_IO, DEBUG, "Infrared: %u unit(s) in view, this one is %i", nl->peers, nl->selfId);
-	}
+/* RP as the machine holds it, after a reset or a load replaced it. */
+static void _syncRegister(struct GBIRNetlink* nl) {
+	const struct GB* gb = nl->d.p;
+	nl->rp = gb->memory.io[GB_REG_RP] & 0xC1;
+	nl->led = nl->rp & 1;
 }
 
 static void _detach(struct GBIRNetlink* nl) {
-	if (!nl->attached) {
+	if (!nl->port.handle) {
 		return;
 	}
-	if (getenv("GBC_IR_STATS")) {
-		mLOG(GB_IO, WARN, "Infrared: %u edges in, %u of them late, the worst by %u ticks",
-		     nl->edgesIn, nl->edgesLate, (unsigned) nl->worstLate);
-	}
-	nl->link->detach(nl->handle);
-	nl->attached = false;
-	nl->anchored = false;
-	nl->handle = NULL;
+	nl->link->detach(nl->port.handle);
+	nl->port.handle = NULL;
+	nl->port.grant = RETRO_LINK_UNBOUNDED;
 	nl->peers = 0;
 	nl->selfId = 0;
 	_forgetPeers(nl);
 }
 
-void GBIRNetlinkCreate(struct GBIRNetlink* nl, const struct retro_link_interface* link, unsigned port,
-                       const struct GBSIONetlink* cable) {
+void GBIRNetlinkCreate(struct GBIRNetlink* nl, const struct retro_link_interface* link, unsigned port) {
 	memset(nl, 0, sizeof(*nl));
 	nl->d.init = GBIRNetlinkInit;
 	nl->d.deinit = GBIRNetlinkDeinit;
 	nl->d.writeRP = GBIRNetlinkWriteRP;
 	nl->d.readLight = GBIRNetlinkReadLight;
 
-	nl->event.context = nl;
-	nl->event.name = "GB IR Netlink";
-	nl->event.callback = _irEvent;
-	nl->event.priority = 0x32;
+	nl->port.context = nl;
+	nl->port.ask = _ask;
+	nl->port.answered = _answered;
+	nl->port.due = _due;
+	nl->port.dueAt = _dueAt;
+	nl->port.grant = RETRO_LINK_UNBOUNDED;
 
 	nl->link = link;
-	nl->port = port;
-	nl->cable = cable;
-	nl->horizon = GBIR_IDLE_HORIZON;
+	nl->portNumber = port;
 	nl->delay = GBIR_LATENCY;
 }
 
@@ -344,42 +197,13 @@ void GBIRNetlinkDestroy(struct GBIRNetlink* nl) {
 	}
 }
 
-void GBIRNetlinkRearm(struct GBIRNetlink* nl) {
-	struct GB* gb = nl->d.p;
-	int32_t step;
-
-	if (!gb || !nl->attached) {
-		return;
-	}
-	/* The clock has been replaced, so it is read afresh, and read HERE: whatever
-	 * the machine runs from this instant has to be counted. */
-	nl->lastRaw = mTimingCurrentTime(&gb->timing);
-	nl->haveRaw = true;
-
-	/* Back on the grid -- but with somebody in view, no further than this
-	 * machine had been granted before the load. A grant is a distance the peer
-	 * promised to stay quiet for, and a machine that ran a whole horizon on
-	 * from wherever the state put it would run past the end of that promise and
-	 * see whatever was flashed there late. */
-	step = _untilGrid(nl, (uint32_t) nl->horizon);
-	if (nl->peers >= 2 && !nl->deaf && nl->grant != RETRO_LINK_UNBOUNDED) {
-		uint64_t left = nl->grant > nl->nowBase ? nl->grant - nl->nowBase : 0;
-		if (left < (uint64_t) step) {
-			step = _evenStep((int32_t) left);
-		}
-	}
-	mTimingDeschedule(&gb->timing, &nl->event);
-	mTimingSchedule(&gb->timing, &nl->event, step);
+bool GBIRNetlinkAttached(const struct GBIRNetlink* nl) {
+	return nl->port.handle != NULL;
 }
 
 /* Called when the driver is installed and again at every reset, which is the
- * first moment the machine's model is known.
- *
- * The port joins the bus here rather than at load for that reason: whether there
- * is a port at all depends on what the machine turned out to be. Once joined it
- * stays joined across resets -- see GBSIONetlinkDeinit for why a reset must not
- * take a machine off its wire -- and comes off only if a reset turns the machine
- * into one that has no port. */
+ * first moment the machine's model is known. A reset keeps the port on its
+ * bus, its ticks and the edges received; the machine's own RP starts again. */
 static bool GBIRNetlinkInit(struct GBInfraredDriver* driver) {
 	struct GBIRNetlink* nl = (struct GBIRNetlink*) driver;
 	struct GB* gb = driver->p;
@@ -394,125 +218,202 @@ static bool GBIRNetlinkInit(struct GBInfraredDriver* driver) {
 		_detach(nl);
 		return true;
 	}
-
-	if (!nl->attached) {
-		nl->handle = nl->link->attach(nl->port, GBIR_PROTOCOL, GBIR_CLOCK_RATE);
-		if (!nl->handle) {
-			mLOG(GB_IO, WARN, "Infrared: the frontend refused port %u", nl->port);
-			return false;
+	if (!nl->port.handle) {
+		nl->port.handle = nl->link->attach(nl->portNumber, RETRO_LINK_PROTOCOL_GBC_IR, GB_LINK_CLOCK_RATE);
+		if (!nl->port.handle) {
+			mLOG(GB_IO, WARN, "Infrared: the frontend refused port %u", nl->portNumber);
+			return true;
 		}
-		nl->attached = true;
-		nl->anchored = false;
-		nl->reannounceUntil = 0;
+		nl->port.grant = RETRO_LINK_UNBOUNDED;
+		nl->promise = 0;
+		nl->lastStamp = 0;
+		nl->delay = GBIR_LATENCY;
+		nl->edgeSeen = false;
+		nl->overflowed = false;
 		_forgetPeers(nl);
+		_membership(nl);
 	}
-
-	/* A reset puts mGBA's cycle counter back to zero. Re-anchor, keeping the
-	 * accumulated total moving forward so the bus never sees this machine's
-	 * clock go back. */
-	nl->haveRaw = false;
-
-	/* On the schedule. The reset has just replaced RP, and the first rendezvous
-	 * is what notices. */
-	nl->horizon = GBIR_IDLE_HORIZON;
-	mTimingDeschedule(&gb->timing, &nl->event);
-	mTimingSchedule(&gb->timing, &nl->event, _untilGrid(nl, GBIR_IDLE_HORIZON));
+	_syncRegister(nl);
 	return true;
 }
 
-/* Off the schedule, but NOT off the bus: see GBSIONetlinkDeinit. */
+/* Off nothing: see GBSIONetlinkDeinit. */
 static void GBIRNetlinkDeinit(struct GBInfraredDriver* driver) {
-	struct GBIRNetlink* nl = (struct GBIRNetlink*) driver;
-	mTimingDeschedule(&driver->p->timing, &nl->event);
+	UNUSED(driver);
 }
 
-/* The value is passed in rather than read out of memory, because GBIOWrite calls
- * the driver before it stores it. */
+/* The value is passed in rather than read out of memory, because GBIOWrite
+ * calls the driver before it stores the register. */
 static void GBIRNetlinkWriteRP(struct GBInfraredDriver* driver, uint8_t value) {
 	struct GBIRNetlink* nl = (struct GBIRNetlink*) driver;
-	uint64_t now;
+	bool on = value & 1;
 
-	if (!nl->attached) {
+	if (!nl->port.handle) {
 		return;
 	}
-	now = _now(nl);
 	nl->rp = value & 0xC1;
-	_setLed(nl, now, value & 1);
+	if (on != nl->led) {
+		uint64_t now = _now(nl);
+		nl->led = on;
+		/* A new burst, if the last edge was long enough ago that nothing can
+		 * be timing the gap between the two. */
+		if (!nl->edgeSeen || now - nl->lastEdge >= GBIR_HOLD) {
+			nl->delay = GBIR_LATENCY;
+		}
+		nl->edgeSeen = true;
+		nl->lastEdge = now;
+	}
+	_tell(nl);
 }
 
 static bool GBIRNetlinkReadLight(struct GBInfraredDriver* driver) {
 	struct GBIRNetlink* nl = (struct GBIRNetlink*) driver;
 
-	if (!nl->attached || nl->deaf || nl->peers < 2) {
+	if (!nl->port.handle || nl->peers < 2 || !GBLinkPortsInFrame(nl->port.ports)) {
 		return false;
 	}
 	_applyDue(nl, _now(nl));
 	return nl->lit != 0;
 }
 
-static void _irEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
-	struct GBIRNetlink* nl = context;
-	uint32_t wakeFlags = RETRO_LINK_WAKE_NONE;
-	uint64_t now;
-	uint64_t safe;
-	int32_t step;
-
-	UNUSED(cyclesLate);
-	if (!nl->attached) {
-		return;
+static void _ask(struct GBLinkPort* port, uint64_t now, uint64_t frameEnd, uint64_t* safe, uint64_t* request) {
+	struct GBIRNetlink* nl = port->context;
+	uint64_t horizon = _hot(nl, now) ? GBIR_LATENCY : GBIR_IDLE_HORIZON;
+	UNUSED(frameEnd);
+	if (nl->promise < now + horizon) {
+		nl->promise = now + horizon;
 	}
-	now = _now(nl);
+	*safe = nl->promise;
+	/* Never more than its own horizon, so that whichever of two units has
+	 * promised the least asks for no more than the other has promised it. */
+	*request = now + horizon;
+}
 
-	_refreshPeers(nl, now);
-	_syncRegister(nl, now);
-	nl->deaf = nl->cable && GBSIONetlinkAttached(nl->cable);
+static void _answered(struct GBLinkPort* port, uint32_t wakeFlags) {
+	struct GBIRNetlink* nl = port->context;
+	uint8_t buf[GBIR_MSG_SIZE];
+	uint64_t tick;
+	unsigned from;
+	size_t len;
 
-	/* The short horizon only with somebody in view. With nobody there is no
-	 * promise to keep, and a machine alone must wake on one beat whatever its
-	 * LED has been doing: when it last flashed is this driver's memory, not the
-	 * machine's, and does not come back with a loaded state. */
-	nl->horizon = (nl->peers >= 2 && _hot(nl, now)) ? GBIR_LATENCY : GBIR_IDLE_HORIZON;
-	safe = now + nl->horizon;
-	if (safe < nl->promised) {
-		safe = nl->promised;
-	}
-
-	/* Never asks for more than its own horizon, which is what keeps two units
-	 * from each waiting for the other to go first: whichever has promised the
-	 * least is asking for no more than everybody has already promised it.
-	 *
-	 * A deaf port asks for nothing at all. That is granted whatever the others
-	 * are doing, so it publishes where it is and waits for nobody. */
-	nl->grant = nl->link->advance(nl->handle, now, safe, nl->deaf ? 0 : now + nl->horizon, &wakeFlags);
-	nl->promised = safe;
-	nl->anchored = true;
-
-	if (wakeFlags & RETRO_LINK_WAKE_TOPOLOGY) {
-		/* The bus was rebuilt under this machine. The count may not have changed
-		 * -- one unit swapped for another leaves it at two -- so the count alone
-		 * cannot be trusted to say so. */
+	if (wakeFlags & (RETRO_LINK_WAKE_TOPOLOGY | RETRO_LINK_WAKE_DETACHED)) {
+		/* What was in view a moment ago is not evidence about what is in view
+		 * now, and a unit that came into view since has been told nothing. */
+		_membership(nl);
 		_forgetPeers(nl);
-		nl->reannounceUntil = now + GBIR_REANNOUNCE;
 	}
 
-	_pump(nl);
+	for (;;) {
+		struct GBIRNetlinkEdge edge;
+		len = sizeof(buf);
+		if (!nl->link->recv_msg(port->handle, &tick, &from, buf, &len)) {
+			if (!len) {
+				break;
+			}
+			if (!nl->link->recv_msg(port->handle, &tick, &from, NULL, &len)) {
+				break;
+			}
+			continue;
+		}
+		if (len != GBIR_MSG_SIZE || buf[0] != GBIR_LEVEL) {
+			continue;
+		}
+		edge.tick = tick;
+		edge.from = (uint8_t) (from < 255 ? from : 255);
+		edge.on = buf[2] & 1;
+		_queue(nl, &edge);
+	}
+}
+
+static void _due(struct GBLinkPort* port, uint64_t now) {
+	struct GBIRNetlink* nl = port->context;
 	_applyDue(nl, now);
+	_tell(nl);
+}
 
-	/* A flash is an edge and is sent as one, but an LED that is simply ON when
-	 * somebody comes into view has no edge left to send. */
-	if (nl->led && nl->peers >= 2 && now < nl->reannounceUntil) {
-		_wire(nl, now, true);
+static uint64_t _dueAt(const struct GBLinkPort* port) {
+	const struct GBIRNetlink* nl = port->context;
+	if (!nl->edgeCount) {
+		return RETRO_LINK_UNBOUNDED;
 	}
+	return nl->edges[nl->edgeHead].tick;
+}
 
-	/* Never further than the horizon, and no further than the grant. Being late
-	 * needs no allowance: the grid is read off the clock as it stands. */
-	step = _untilGrid(nl, (uint32_t) nl->horizon);
-	if (!nl->deaf && nl->grant != RETRO_LINK_UNBOUNDED) {
-		if (wakeFlags != RETRO_LINK_WAKE_NONE && nl->grant <= now) {
-			step = GBIR_RETRY;
-		} else if (nl->grant > now && nl->grant - now < (uint64_t) step) {
-			step = _evenStep((int32_t) (nl->grant - now));
+size_t GBIRNetlinkStateSize(void) {
+	return GBIR_STATE_SIZE;
+}
+
+/* The waiting edges oldest first and the rest of the ring as zeros, so two
+ * machines in one state save the same bytes however they came to it. */
+void GBIRNetlinkSave(struct GBIRNetlink* nl, uint8_t* out) {
+	uint8_t* p = out;
+	unsigned i;
+
+	memset(out, 0, GBIR_STATE_SIZE);
+	GBLinkPut32(&p, (uint32_t) nl->selfId);
+	GBLinkPut32(&p, nl->peers);
+	GBLinkPut64(&p, nl->promise);
+	GBLinkPut64(&p, nl->lastStamp);
+	GBLinkPut8(&p, nl->rp);
+	GBLinkPut8(&p, nl->led);
+	GBLinkPut8(&p, nl->told);
+	GBLinkPut64(&p, nl->delay);
+	GBLinkPut64(&p, nl->lastEdge);
+	GBLinkPut8(&p, nl->edgeSeen);
+	GBLinkPut32(&p, nl->lit);
+	GBLinkPut32(&p, nl->edgeCount);
+	for (i = 0; i < nl->edgeCount; ++i) {
+		const struct GBIRNetlinkEdge* edge = &nl->edges[(nl->edgeHead + i) % GBIR_EDGE_MAX];
+		GBLinkPut64(&p, edge->tick);
+		GBLinkPut8(&p, edge->from);
+		GBLinkPut8(&p, edge->on);
+	}
+}
+
+void GBIRNetlinkLoad(struct GBIRNetlink* nl, const uint8_t* in) {
+	const uint8_t* p = in;
+	int savedId;
+	unsigned savedPeers;
+	unsigned i;
+
+	savedId = (int) GBLinkTake32(&p);
+	savedPeers = GBLinkTake32(&p);
+	nl->promise = GBLinkTake64(&p);
+	nl->lastStamp = GBLinkTake64(&p);
+	nl->rp = GBLinkTake8(&p);
+	nl->led = GBLinkTake8(&p);
+	nl->told = GBLinkTake8(&p);
+	nl->delay = GBLinkTake64(&p);
+	if (nl->delay > GBIR_IDLE_HORIZON) {
+		nl->delay = GBIR_IDLE_HORIZON;
+	}
+	nl->lastEdge = GBLinkTake64(&p);
+	nl->edgeSeen = GBLinkTake8(&p);
+	nl->lit = GBLinkTake32(&p);
+	nl->edgeCount = GBLinkTake32(&p);
+	if (nl->edgeCount > GBIR_EDGE_MAX) {
+		nl->edgeCount = GBIR_EDGE_MAX;
+	}
+	nl->edgeHead = 0;
+	for (i = 0; i < nl->edgeCount; ++i) {
+		nl->edges[i].tick = GBLinkTake64(&p);
+		nl->edges[i].from = GBLinkTake8(&p);
+		nl->edges[i].on = GBLinkTake8(&p);
+	}
+	nl->port.grant = RETRO_LINK_UNBOUNDED;
+	if (nl->port.handle) {
+		_membership(nl);
+		if (nl->peers != savedPeers || nl->selfId != savedId) {
+			_forgetPeers(nl);
 		}
 	}
-	mTimingSchedule(timing, &nl->event, step);
+}
+
+void GBIRNetlinkForget(struct GBIRNetlink* nl) {
+	_forgetPeers(nl);
+	nl->port.grant = RETRO_LINK_UNBOUNDED;
+	if (nl->port.handle) {
+		_membership(nl);
+		_syncRegister(nl);
+	}
 }

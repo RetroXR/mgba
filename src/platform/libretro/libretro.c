@@ -93,10 +93,11 @@ static const struct retro_link_port_info* const gbaLinkPortList[] = {
 };
 #ifdef M_CORE_GB
 static const struct retro_link_port_info gbLinkPortInfo[] = {
-	{ 0, RETRO_LINK_PROTOCOL_GB_SIO, "Link cable", GB_LINK_CLOCK_RATE, 2, 0, 0 }
+	{ 0, RETRO_LINK_PROTOCOL_GB_SIO, "Link cable", GB_LINK_CLOCK_RATE, 2, 0, 0 },
+	{ 1, RETRO_LINK_PROTOCOL_GBC_IR, "Infrared port", GB_LINK_CLOCK_RATE, 0, 0, 0 }
 };
 static const struct retro_link_port_info* const gbLinkPortList[] = {
-	&gbLinkPortInfo[0], NULL
+	&gbLinkPortInfo[0], &gbLinkPortInfo[1], NULL
 };
 #endif
 
@@ -559,7 +560,7 @@ static struct GBAudio* _psg(void) {
 static size_t _linkedDriverSize(void) {
 #ifdef M_CORE_GB
 	if (_gbLinked()) {
-		return GB_LINK_PORTS_STATE_SIZE + GBSIONetlinkStateSize();
+		return GB_LINK_PORTS_STATE_SIZE + 1 + GBSIONetlinkStateSize() + 1 + GBIRNetlinkStateSize();
 	}
 #endif
 	return 0;
@@ -600,8 +601,17 @@ static void _saveLinkedRecord(uint8_t* record) {
 	if (_gbLinked()) {
 		GBLinkPortsSave(&gbLinkPorts, p);
 		p += GB_LINK_PORTS_STATE_SIZE;
-		GBSIONetlinkSave(&gbNetlink, p);
+		/* Each port's record behind whether it is attached, zeros if not. */
+		*p++ = GBSIONetlinkAttached(&gbNetlink);
+		if (GBSIONetlinkAttached(&gbNetlink)) {
+			GBSIONetlinkSave(&gbNetlink, p);
+		}
 		p += GBSIONetlinkStateSize();
+		*p++ = GBIRNetlinkAttached(&gbIrNetlink);
+		if (GBIRNetlinkAttached(&gbIrNetlink)) {
+			GBIRNetlinkSave(&gbIrNetlink, p);
+		}
+		p += GBIRNetlinkStateSize();
 	}
 #endif
 	mAudioBufferDump(buffer, (int16_t*) p, mAudioBufferAvailable(buffer), 0);
@@ -664,8 +674,22 @@ static void _loadLinkedRecord(const uint8_t* record) {
 	if (_gbLinked()) {
 		GBLinkPortsLoad(&gbLinkPorts, p);
 		p += GB_LINK_PORTS_STATE_SIZE;
-		GBSIONetlinkLoad(&gbNetlink, p);
-		p += GBSIONetlinkStateSize();
+		if (GBSIONetlinkAttached(&gbNetlink)) {
+			if (p[0]) {
+				GBSIONetlinkLoad(&gbNetlink, p + 1);
+			} else {
+				GBSIONetlinkForget(&gbNetlink);
+			}
+		}
+		p += 1 + GBSIONetlinkStateSize();
+		if (GBIRNetlinkAttached(&gbIrNetlink)) {
+			if (p[0]) {
+				GBIRNetlinkLoad(&gbIrNetlink, p + 1);
+			} else {
+				GBIRNetlinkForget(&gbIrNetlink);
+			}
+		}
+		p += 1 + GBIRNetlinkStateSize();
 	}
 #endif
 	mAudioBufferClear(buffer);
@@ -683,8 +707,11 @@ static void _forgetLinkedRecord(void) {
 #ifdef M_CORE_GB
 	if (_gbLinked()) {
 		GBLinkPortsRestart(&gbLinkPorts);
-		if (gbNetlinkAttached) {
+		if (GBSIONetlinkAttached(&gbNetlink)) {
 			GBSIONetlinkForget(&gbNetlink);
+		}
+		if (GBIRNetlinkAttached(&gbIrNetlink)) {
+			GBIRNetlinkForget(&gbIrNetlink);
 		}
 	}
 #endif
@@ -1327,6 +1354,17 @@ bool retro_load_game(const struct retro_game_info* game) {
 			GBLinkPortsAdd(&gbLinkPorts, &gbNetlink.port);
 			GBSIOSetDriver(&((struct GB*) core->board)->sio, &gbNetlink.d);
 			gbNetlinkAttached = true;
+		}
+
+		/* Infrared. Installed for every Game Boy and joined to the bus only by
+		 * one that turns out to have the port, which is not known until the
+		 * machine is reset and its model chosen. It advances with the cable,
+		 * every advance one advance_multi of both. */
+		if (linkInterface) {
+			GBIRNetlinkCreate(&gbIrNetlink, linkInterface, 1);
+			GBLinkPortsAdd(&gbLinkPorts, &gbIrNetlink.port);
+			GBSetInfraredDriver((struct GB*) core->board, &gbIrNetlink.d);
+			gbIrNetlinkAttached = true;
 		}
 #endif
 	}
