@@ -1,0 +1,41 @@
+# Super Mario Advance's single-pak Mario Bros. over the link cable
+# (gba-sio), on mGBA. Console 0 has the cartridge; console 1 has none and
+# boots the BIOS, which waits on the link port. Console 0 picks
+# Multiplayer, sees P1 and P2, starts Mario Bros. Battle and sends the
+# client program over the cable: the BIOS multiboot handshake in
+# multiplayer mode, then the program in normal mode. Console 1 boots it, and
+# Mario (console 0) and Luigi (console 1) play, each moving with its own
+# input, both screens alike. The state is saved in the middle of the upload,
+# with transfers in flight; in play the cable is pulled and plugged back in,
+# then console 1 is reset.
+#
+# Binds: mgba, the core; sma, Super Mario Advance (USA, Europe), whose .gba
+# has the SHA-1 f071d45d8f5cb05b48d7d2b804c6cb6a79ad96fb; sys, a folder
+# holding gba_bios.bin (SHA-1 300c20df6731a33952ded8c436f7f186d25d3492).
+system sys
+console 0 core=mgba rom=sma
+console 1 core=mgba
+input 0 0 gba_sma_c0.inp
+input 1 0 gba_sma_c1.inp
+0 cable 0:0 1:0
+# 0x020000B2 is the fixed 0x96 byte of a cartridge header: in console 1's
+# work RAM only once the client program's header has come over the cable.
+1040 expect 1 addr 33554610 0
+1400 checkpoint menu
+1825 save mid
+1825 checkpoint in_flight
+2200 checkpoint loading
+2200 expect 1 addr 33554610 150
+3000 checkpoint play
+# 0x03006C38 holds Luigi's X on both consoles: 86 before console 1 moves
+# him left, 60 after, on the console that has the cartridge too.
+3140 expect 0 addr 50359352 86
+3140 expect 1 addr 50359352 86
+3215 checkpoint moved
+3215 expect 0 addr 50359352 60
+3215 expect 1 addr 50359352 60
+3400 uncable 0:0
+3460 cable 0:0 1:0
+3600 reset 1
+3700 checkpoint after
+3800 end

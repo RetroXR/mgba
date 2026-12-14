@@ -1,0 +1,5 @@
+# frame, joypad mask (hex), held until the next line
+3150 0040
+3210 0000
+3250 0100
+3256 0000
