@@ -22,6 +22,7 @@
 #include <mgba/gba/core.h>
 #include <mgba/gba/interface.h>
 #include <mgba/internal/gba/gba.h>
+#include <mgba/internal/gba/serialize.h>
 #endif
 #include <mgba-util/memory.h>
 #include <mgba-util/vfs.h>
@@ -85,11 +86,10 @@ static bool netlinkAttached = false;
 /* Each platform's port list. Port numbers are the platform's own, so the list
  * is given in retro_load_game, once the platform is known. */
 static const struct retro_link_port_info gbaLinkPortInfo[] = {
-	{ 0, RETRO_LINK_PROTOCOL_GBA_SIO, "Link cable", 16777216, 4, 0, 0 },
-	{ 1, RETRO_LINK_PROTOCOL_GBA_JOY, "GameCube cable", 16777216, 2, 0, 0 }
+	{ 0, RETRO_LINK_PROTOCOL_GBA_SIO, "Link cable", 16777216, 4, 0, 0 }
 };
 static const struct retro_link_port_info* const gbaLinkPortList[] = {
-	&gbaLinkPortInfo[0], &gbaLinkPortInfo[1], NULL
+	&gbaLinkPortInfo[0], NULL
 };
 #ifdef M_CORE_GB
 static const struct retro_link_port_info gbLinkPortInfo[] = {
@@ -442,8 +442,16 @@ static bool _gbLinked(void) {
 #endif
 }
 
+static bool _gbaLinked(void) {
+#ifdef M_CORE_GBA
+	return core->platform(core) == mPLATFORM_GBA && netlinkAttached && GBASIONetlinkAttached(&netlink);
+#else
+	return false;
+#endif
+}
+
 static bool _linked(void) {
-	return shownBuffer && _gbLinked();
+	return shownBuffer && (_gbLinked() || _gbaLinked());
 }
 
 static void _linkedFrameEnded(void* context) {
@@ -704,6 +712,11 @@ static void _loadLinkedRecord(const uint8_t* record) {
  * ticks and forgets its peers, and the pictures go black with no audio
  * carried, as a new process would load it. */
 static void _forgetLinkedRecord(void) {
+#ifdef M_CORE_GBA
+	if (_gbaLinked()) {
+		GBASIONetlinkForget(&netlink);
+	}
+#endif
 #ifdef M_CORE_GB
 	if (_gbLinked()) {
 		GBLinkPortsRestart(&gbLinkPorts);
@@ -992,6 +1005,20 @@ void retro_run(void) {
 		}
 	}
 
+#ifdef M_CORE_GBA
+	if (_gbaLinked()) {
+		/* A fixed span of 280896 cycles, ended by emulated time. */
+		if (GBASIONetlinkInAdvance(&netlink)) {
+			GBASIONetlinkFrameResume(&netlink);
+		} else {
+			GBASIONetlinkFrameStart(&netlink);
+		}
+		while (!GBASIONetlinkFrameDone(&netlink)) {
+			core->runLoop(core);
+		}
+		GBASIONetlinkFrameEnd(&netlink);
+	} else
+#endif
 #ifdef M_CORE_GB
 	if (_gbLinked()) {
 		/* A fixed span, ended by emulated time: a Game Boy's own frame
@@ -1320,7 +1347,9 @@ bool retro_load_game(const struct retro_game_info* game) {
 		/* Link cable. Attaching is what tells the bus this machine's serial
 		 * hardware is live; the frontend decides separately what it is cabled
 		 * to, so this is safe whether or not anything ever connects. */
-		_getLinkInterface(gbaLinkPortList, 0);
+		/* A linked GBA may be saved inside an advance: its driver keeps the
+		 * advance in its block of the state. */
+		_getLinkInterface(gbaLinkPortList, RETRO_LINK_SAVE_IN_ADVANCE);
 		if (linkInterface && _linkWanted()) {
 			GBASIONetlinkCreate(&netlink, linkInterface, 0);
 			GBASIOSetDriver(&((struct GBA*) core->board)->sio, &netlink.d);
@@ -1496,7 +1525,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	core->reset(core);
 	_setupMaps(core);
 
-	if (_gbLinked()) {
+	if (_gbLinked() || _gbaLinked()) {
 		shownBuffer = malloc(VIDEO_BUFF_SIZE);
 		memset(shownBuffer, 0xFF, VIDEO_BUFF_SIZE);
 		memset(&linkedCallbacks, 0, sizeof(linkedCallbacks));
@@ -1593,14 +1622,45 @@ bool retro_unserialize(const void* data, size_t size) {
 	size_t recordSize = _findLinkedRecord(data, size);
 	const uint8_t* record = (const uint8_t*) data + size - recordSize;
 	bool linked = _linked();
+	bool driverBlock = false;
 	/* A record this core cannot take is refused before anything is loaded. */
 	if (linked && recordSize && !_linkedRecordValid(record, recordSize)) {
 		return false;
 	}
 	struct VFile* vfm = VFileFromConstMemory(data, size - recordSize);
+#ifdef M_CORE_GBA
+	/* And so is a link driver's block it cannot take. */
+	if (linked && _gbaLinked()) {
+		struct mStateExtdata extdata;
+		struct mStateExtdataItem item;
+		bool valid = true;
+		mStateExtdataInit(&extdata);
+		if (mCoreExtractExtdata(core, vfm, &extdata) &&
+		    mStateExtdataGet(&extdata, EXTDATA_SUBSYSTEM_START + GBA_SUBSYSTEM_SIO_DRIVER, &item) &&
+		    item.data && (size_t) item.size > sizeof(uint32_t)) {
+			uint32_t type;
+			LOAD_32LE(type, 0, item.data);
+			if (type == GBA_NETLINK_DRIVER_ID) {
+				driverBlock = true;
+				valid = GBASIONetlinkStateValid((const uint8_t*) item.data + sizeof(type), item.size - sizeof(type));
+			}
+		}
+		mStateExtdataDeinit(&extdata);
+		if (!valid) {
+			vfm->close(vfm);
+			return false;
+		}
+		vfm->seek(vfm, 0, SEEK_SET);
+	}
+#endif
 	bool success = mCoreLoadStateNamed(core, vfm, SAVESTATE_RTC);
 	vfm->close(vfm);
 	if (success && linked) {
+#ifdef M_CORE_GBA
+		if (_gbaLinked() && !driverBlock) {
+			GBASIONetlinkForget(&netlink);
+		}
+#endif
 		if (recordSize) {
 			_loadLinkedRecord(record);
 		} else {

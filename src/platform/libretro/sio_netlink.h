@@ -15,6 +15,48 @@ CXX_GUARD_START
 
 #include "libretro.h"
 
+/* One retro_run of a linked GBA, in link ticks: mGBA's VIDEO_TOTAL_LENGTH, so
+ * the consoles on a bus reach every frame edge at the same instant. */
+#define GBA_NETLINK_FRAME_SPAN 280896
+
+/* Sends asked for outside the frame, where the header allows none, are held
+ * and sent after the next frame-start advance. */
+#define GBA_NETLINK_MAX_HELD 16
+#define GBA_NETLINK_MESSAGE_SIZE 12
+
+/* The most messages taken off the bus and waiting for their landing ticks. */
+#define GBA_NETLINK_MAX_QUEUED 64
+
+struct GBASIONetlinkHeldSend {
+	uint64_t tick;
+	unsigned to;
+	uint8_t message[GBA_NETLINK_MESSAGE_SIZE];
+};
+
+struct GBASIONetlinkQueued {
+	uint64_t tick;
+	unsigned from;
+	uint8_t message[GBA_NETLINK_MESSAGE_SIZE];
+};
+
+/* One port's entry in an advance, as it was asked. */
+struct GBASIONetlinkAdvance {
+	uint64_t local;
+	uint64_t safe;
+	uint64_t request;
+	uint32_t wake;
+};
+
+enum GBASIONetlinkFrame {
+	/* Between two retro_run calls, as in retro_load_game, retro_reset and
+	 * retro_unserialize. */
+	GBA_NETLINK_AT_EDGE,
+	/* From the frame-start advance until the frame-end event. */
+	GBA_NETLINK_IN_FRAME,
+	/* From the frame-end event until the frame-end publish. */
+	GBA_NETLINK_FRAME_ENDED
+};
+
 /* A GBA link cable carried by the frontend's link bus.
  *
  * This is GBASIOLockstepCoordinator's job done one level up. The coordinator
@@ -37,7 +79,6 @@ CXX_GUARD_START
 struct GBASIONetlink {
 	struct GBASIODriver d;
 	struct mTimingEvent event;
-	struct mTimingEvent joyEvent;
 
 	const struct retro_link_interface* link;
 	unsigned port;
@@ -49,24 +90,6 @@ struct GBASIONetlink {
 	 * for a core that does everything on one. This holds for any of them. */
 	retro_link_port_t *handle;
 	bool attached;
-
-	/* The GameCube cable, on a port of its own.
-	 *
-	 * A GBA has one EXT socket and what is in it decides who it talks to: a link
-	 * lead to another handheld, or a GameCube lead to a console that treats it as
-	 * a controller with a screen. The two speak nothing in common -- one is a
-	 * symmetric exchange between equals, the other is a bus where the GameCube
-	 * asks and the GBA answers -- so they carry different protocol ids and the
-	 * bus refuses to join one to the other, which is the same refusal the room's
-	 * plug groups make with the sockets.
-	 *
-	 * Two bus ports rather than one because the id is fixed at attach and this
-	 * machine cannot know which lead someone is about to push in. The room picks
-	 * by seating a cable against one port or the other. */
-	unsigned joyPort;
-	retro_link_port_t *joyHandle;
-	bool joyAttached;
-	unsigned joyPeers;
 
 	/* Index on the bus. Player 0 owns the clock and is the only one that may
 	 * originate a transfer, matching real hardware. */
@@ -92,6 +115,7 @@ struct GBASIONetlink {
 	 * promise and event cadence. Keeping two always-equal fields only allowed
 	 * transitions to update one without the other. */
 	uint64_t syncGrain;
+	/* The promise: the highest safe tick published, never lowered. */
 	uint64_t publishedSafeUntil;
 	uint64_t activeUntil;
 
@@ -148,10 +172,78 @@ struct GBASIONetlink {
 	uint32_t normalData[MAX_GBAS];
 
 	uint32_t received;
+
+	/* The frame. Its edge is the tick the previous frame-end publish gave, and
+	 * is unknown after an attach or a reset until the next frame-start
+	 * advance takes it from the clock. */
+	struct mTimingEvent frameEndEvent;
+	enum GBASIONetlinkFrame frame;
+	uint64_t frameEdge;
+	bool frameEdgeKnown;
+	uint64_t frameEnd;
+
+	/* The port's latest grant, and the local tick the latest advance
+	 * reported, which may only go back across a reset. */
+	uint64_t grant;
+	uint64_t reportedLocal;
+	bool reportedLocalKnown;
+	/* The latest tick the link event may fall due at: the grant, or one cycle
+	 * on when the machine already stands past it. */
+	uint64_t eventLimit;
+
+	/* The advance being made. A state saved
+	 * while it waits holds it, with the tick and lateness of the link event
+	 * that made it, whose work goes on after it; a load of that state sets
+	 * resume until the next retro_run makes the advance again. */
+	struct GBASIONetlinkAdvance advance[1];
+	unsigned advanceCount;
+	bool advancing;
+	bool resume;
+	uint64_t eventNow;
+	uint32_t eventLate;
+
+	struct GBASIONetlinkHeldSend held[GBA_NETLINK_MAX_HELD];
+	unsigned heldCount;
+
+	/* The pending queue, in landing order and then by sender, and the event
+	 * that applies each message at its landing tick. */
+	struct mTimingEvent queueEvent;
+	struct GBASIONetlinkQueued queue[GBA_NETLINK_MAX_QUEUED];
+	unsigned queueCount;
 };
 
 void GBASIONetlinkCreate(struct GBASIONetlink*, const struct retro_link_interface* link, unsigned port);
 void GBASIONetlinkDestroy(struct GBASIONetlink*);
+
+/* The driver's id on its block in a save state. */
+#define GBA_NETLINK_DRIVER_ID 0x4B4E4C4E
+/* Whether a block saved by this driver, after its id, is one it can load. */
+bool GBASIONetlinkStateValid(const void* state, size_t size);
+/* A state with no block for this driver was loaded while a port is
+ * attached: the link keeps its ticks and forgets the frame edge, any
+ * transfer and what its peers sent. */
+void GBASIONetlinkForget(struct GBASIONetlink*);
+
+/* While a port is attached, retro_run calls GBASIONetlinkFrameStart, or
+ * GBASIONetlinkFrameResume after a load of a state saved inside an advance,
+ * runs the core until GBASIONetlinkFrameDone, then calls
+ * GBASIONetlinkFrameEnd. */
+bool GBASIONetlinkAttached(const struct GBASIONetlink*);
+/* The frame-start advance, then the held sends, the membership and the
+ * messages it made receivable; books the frame-end event a span after the
+ * edge. */
+void GBASIONetlinkFrameStart(struct GBASIONetlink*);
+/* The state loaded last was saved inside an advance. */
+bool GBASIONetlinkInAdvance(const struct GBASIONetlink*);
+/* In place of the frame-start advance: makes the saved advance again, takes
+ * the messages it made receivable and finishes the link event's work, then
+ * books the frame-end event at the saved frame's end. */
+void GBASIONetlinkFrameResume(struct GBASIONetlink*);
+/* The frame-end event has fired. */
+bool GBASIONetlinkFrameDone(const struct GBASIONetlink*);
+/* The frame-end publish and the messages it made receivable; the frame-end
+ * tick becomes the next edge. */
+void GBASIONetlinkFrameEnd(struct GBASIONetlink*);
 
 CXX_GUARD_END
 

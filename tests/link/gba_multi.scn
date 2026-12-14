@@ -1,0 +1,33 @@
+# Two Game Boy Advances in multiplayer mode over the link cable (gba-sio),
+# on mGBA. No commercial game with a multiplayer link was at hand, so each
+# runs gba_multi/multi.c, built with gba_multi/build.sh: the parent clocks
+# one 115200 bit/s transfer a frame, each console sends its frame count with
+# its A button in bit 15, and each keeps the words it received in EWRAM and
+# shows them as its backdrop colour. No BIOS: mGBA's own boots the program.
+# The state is saved with transfers running; then the cable is pulled and
+# plugged back in, and console 1 is reset.
+#
+# Binds: mgba, the core; multi, multi.gba.
+console 0 core=mgba rom=multi
+console 1 core=mgba rom=multi
+input 0 0 gba_multi_c0.inp
+input 1 0 gba_multi_c1.inp
+0 cable 0:0 1:0
+# Word 0 is the parent's, word 1 the child's; 0x02000008 counts the
+# transfers that brought the other console's word.
+200 checkpoint linked
+200 expect 0 addr 33554440 200
+200 expect 1 addr 33554440 200
+200 expect 1 addr 33554433 0
+200 expect 0 addr 33554435 0
+280 expect 1 addr 33554433 129
+300 expect 0 addr 33554435 129
+400 save mid
+400 checkpoint saved
+500 checkpoint played
+600 uncable 0:0
+630 expect 0 addr 33554434 87
+660 cable 0:0 1:0
+720 reset 1
+840 checkpoint after
+900 end

@@ -1,0 +1,23 @@
+# Two Game Boy Advances with no cartridge, from the BIOS, cabled together
+# (gba-sio) on mGBA. Each plays the start-up animation and sound, then waits
+# on the link port for a program that nobody sends, so the cable carries the
+# drivers' mode and line announcements only; the run proves the fixed span,
+# the no-cartridge boot, and pictures and sound across a save, a cable
+# pulled and plugged back in, and a reset of each console.
+#
+# Binds: mgba, the core; sys, a folder holding gba_bios.bin (SHA-1
+# 300c20df6731a33952ded8c436f7f186d25d3492).
+system sys
+console 0 core=mgba
+console 1 core=mgba
+0 cable 0:0 1:0
+60 checkpoint boot
+100 save mid
+100 checkpoint saved
+300 checkpoint waiting
+360 uncable 0:0
+400 cable 0:0 1:0
+440 reset 1
+500 reset 0
+560 checkpoint after
+700 end
