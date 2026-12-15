@@ -64,15 +64,13 @@ jobs:
 
       # Every flag here is load-bearing and was found the hard way on a desktop:
       # without the policy version the vendored zlib and libpng refuse to
-      # configure, without ENABLE_DIRECTORIES the Windows VFS source does not
-      # compile, and with zlib found but not linked the core fails at crc32.
+      # configure, and with zlib found but not linked the core fails at crc32.
       - name: Configure (MSVC)
         run: >
           cmake -S . -B build-win -G "Visual Studio 18 2026" -A x64
           -DBUILD_LIBRETRO=ON -DBUILD_QT=OFF -DBUILD_SDL=OFF
           -DSKIP_LIBRARY=ON -DUSE_DISCORD_RPC=OFF
           "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
-          "-DCMAKE_C_FLAGS=/DENABLE_DIRECTORIES"
           -DUSE_ZLIB=OFF -DUSE_PNG=OFF -DUSE_LIBZIP=OFF -DUSE_MINIZIP=OFF
           -DUSE_LZMA=OFF -DUSE_SQLITE3=OFF -DUSE_ELF=OFF -DUSE_FFMPEG=OFF
           -DUSE_EPOXY=OFF
