@@ -92,7 +92,7 @@ static void _wire(struct GBIRNetlink* nl, uint64_t now, bool on) {
 
 /* Sends the LED's state when it is not what the peers last heard, and only
  * inside a frame. */
-static void _tell(struct GBIRNetlink* nl) {
+static void _publishLevel(struct GBIRNetlink* nl) {
 	if (!nl->port.handle || nl->peers < 2 || nl->told == nl->led || !GBLinkPortsInFrame(nl->port.ports)) {
 		return;
 	}
@@ -263,7 +263,7 @@ static void GBIRNetlinkWriteRP(struct GBInfraredDriver* driver, uint8_t value) {
 		nl->edgeSeen = true;
 		nl->lastEdge = now;
 	}
-	_tell(nl);
+	_publishLevel(nl);
 }
 
 static bool GBIRNetlinkReadLight(struct GBInfraredDriver* driver) {
@@ -328,7 +328,7 @@ static void _answered(struct GBLinkPort* port, uint32_t wakeFlags) {
 static void _due(struct GBLinkPort* port, uint64_t now) {
 	struct GBIRNetlink* nl = port->context;
 	_applyDue(nl, now);
-	_tell(nl);
+	_publishLevel(nl);
 }
 
 static uint64_t _dueAt(const struct GBLinkPort* port) {
