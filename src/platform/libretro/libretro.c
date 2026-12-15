@@ -1823,9 +1823,6 @@ void GBARetroLog(struct mLogger* logger, int category, enum mLogLevel level, con
 		return;
 	}
 
-	char message[128];
-	vsnprintf(message, sizeof(message), format, args);
-
 	enum retro_log_level retroLevel = RETRO_LOG_INFO;
 	switch (level) {
 	case mLOG_ERROR:
@@ -1860,6 +1857,8 @@ void GBARetroLog(struct mLogger* logger, int category, enum mLogLevel level, con
 		return;
 	}
 #endif
+	char message[128];
+	vsnprintf(message, sizeof(message), format, args);
 	logCallback(retroLevel, "%s: %s\n", mLogCategoryName(category), message);
 }
 
