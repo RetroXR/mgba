@@ -26,6 +26,7 @@
 #   Windows  mgba_libretro.dll.zip          containing mgba_libretro.dll
 #   Android  mgba_libretro_android.so.zip   containing mgba_libretro_android.so
 #   Linux    mgba_libretro.so.zip           containing mgba_libretro.so
+#   Linux arm64 mgba_libretro_arm64.so.zip     containing mgba_libretro.so
 #   macOS    mgba_libretro_arm64.dylib.zip
 #            mgba_libretro_x86_64.dylib.zip  each containing mgba_libretro.dylib
 #
@@ -212,8 +213,16 @@ jobs:
   # one does too, and the package step fails the run if anything but libc and
   # libm is named.
   linux:
-    name: Linux x86_64
-    runs-on: ubuntu-22.04
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    # arm64 on GitHub's native arm64 runner (no cross compile): the same build,
+    # published beside the x86_64 one with an _arm64 suffix. The x86_64 asset
+    # keeps its old name, which retroXR builds already out there download.
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-22.04, suffix: '' }
+          - { arch: arm64, runner: ubuntu-22.04-arm, suffix: _arm64 }
     steps:
       - name: Install dependencies
         run: |
@@ -265,19 +274,19 @@ jobs:
 
           readelf -d stage/mgba_libretro.so | grep NEEDED
           if readelf -d stage/mgba_libretro.so | grep NEEDED \
-               | grep -Ev '\[(libc|libm|libpthread|libdl|ld-linux-x86-64)\.so'; then
+               | grep -Ev '\[(libc|libm|libpthread|libdl|ld-linux-x86-64|ld-linux-aarch64)\.so'; then
             echo "FATAL: mgba_libretro.so needs a library a desktop may not have"
             exit 1
           fi
 
-          (cd stage && zip -q -X ../mgba_libretro.so.zip mgba_libretro.so)
+          (cd stage && zip -q -X ../mgba_libretro${{ matrix.suffix }}.so.zip mgba_libretro.so)
           file stage/mgba_libretro.so
-          ls -lh mgba_libretro.so.zip
+          ls -lh mgba_libretro${{ matrix.suffix }}.so.zip
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux
-          path: mgba_libretro.so.zip
+          name: linux${{ matrix.suffix }}
+          path: mgba_libretro${{ matrix.suffix }}.so.zip
           if-no-files-found: error
 
   # Both architectures on one Apple Silicon runner. CMake cross-compiles to
@@ -373,7 +382,7 @@ jobs:
           cat > notes.md <<EOF
           mGBA libretro core built for retroXR, from \`$GITHUB_SHA\`.
 
-          Windows x86_64, Android arm64-v8a, Linux x86_64 and macOS arm64 and
+          Windows x86_64, Android arm64-v8a, Linux x86_64 and arm64, and macOS arm64 and
           x86_64. The source for these binaries is this tag.
 
           Over the stock buildbot build this reaches mGBA's link coordinator
@@ -405,6 +414,7 @@ jobs:
             dist/mgba_libretro.dll.zip \
             dist/mgba_libretro_android.so.zip \
             dist/mgba_libretro.so.zip \
+            dist/mgba_libretro_arm64.so.zip \
             dist/mgba_libretro_arm64.dylib.zip \
             dist/mgba_libretro_x86_64.dylib.zip \
             --repo "$GITHUB_REPOSITORY" --clobber
