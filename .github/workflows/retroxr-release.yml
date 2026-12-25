@@ -295,7 +295,9 @@ jobs:
   # either break the x86_64 link or pin the core to a Homebrew prefix.
   macos:
     name: macOS ${{ matrix.arch }}
-    runs-on: macos-15
+    # The Intel image: GitHub's Apple Silicon pool leaves jobs queued for hours.
+    # arm64 is the cross build here.
+    runs-on: macos-15-intel
     strategy:
       matrix:
         include:
