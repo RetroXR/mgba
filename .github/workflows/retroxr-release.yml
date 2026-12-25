@@ -297,7 +297,7 @@ jobs:
     name: macOS ${{ matrix.arch }}
     # The Intel image: GitHub's Apple Silicon pool leaves jobs queued for hours.
     # arm64 is the cross build here.
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     strategy:
       matrix:
         include:
